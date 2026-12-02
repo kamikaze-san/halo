@@ -13,7 +13,7 @@ from halo.environments.episodes.episode_keys import (
     REWARD_DETAILS_KEY,
     SOLVE_RATE_KEY,
 )
-from halo.environments.episodes.messages import Trajectory
+from halo.environments.episodes.messages import Trajectory, message_text
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.rewards.samples import CUT_CALL_NOTE
 from halo.rewards.terms import REWARD_COMPONENT_PREFIX
@@ -94,7 +94,7 @@ class RolloutMetricsMixin:
         for m in trajectory.messages:
             if m.role == "system":
                 continue
-            seg = f"[{m.role}] {m.content or ''}".rstrip()
+            seg = f"[{m.role}] {message_text(m.content)}".rstrip()
             if m.thinking:
                 seg += f"\n  <reasoning> {m.thinking}"
             calls = [(tc, "") for tc in m.tool_calls or []] + [

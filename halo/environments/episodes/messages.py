@@ -1,8 +1,12 @@
 """An episode's conversation: messages, the trajectory holding them, step results, and the engine's view."""
 
+import base64
+import io
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
+
+from PIL import Image
 
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import EPISODE_INVALID_KEY
@@ -34,6 +38,43 @@ def _content_text(content: Any) -> Any:
     return "".join(part["text"] for part in content)
 
 
+IMAGE_PART_TYPE = "image_url"
+_DATA_URI_PREFIX = "data:image/"
+
+
+def image_part(image_bytes: bytes, mime: str = "image/jpeg") -> dict[str, Any]:
+    """One OpenAI-style image content part (a base64 data URI), the form the rollout engines read."""
+    encoded = base64.b64encode(image_bytes).decode("ascii")
+    return {"type": IMAGE_PART_TYPE, "image_url": {"url": f"data:{mime};base64,{encoded}"}}
+
+
+def message_text(content: Any) -> str:
+    """A string as is, a content-part list by its text parts joined (image parts carry no text), ``None`` as empty."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    return "".join(
+        part["text"] for part in content if isinstance(part, dict) and part.get("type") == "text" and part.get("text")
+    )
+
+
+def message_images(content: Any) -> list[Image.Image]:
+    """The images a content-part list carries, decoded from their data URIs in order; none for a string. A part that is
+    not a base64 data URI raises: the trainer cannot rebuild pixels from a URL it does not fetch."""
+    if not isinstance(content, list):
+        return []
+    images = []
+    for part in content:
+        if not (isinstance(part, dict) and part.get("type") == IMAGE_PART_TYPE):
+            continue
+        url = (part.get("image_url") or {}).get("url", "")
+        if not url.startswith(_DATA_URI_PREFIX) or ";base64," not in url:
+            raise ValueError(f"an image part must be a base64 data URI (data:image/...;base64,...), got {url[:40]!r}")
+        images.append(Image.open(io.BytesIO(base64.b64decode(url.split(";base64,", 1)[1]))).convert("RGB"))
+    return images
+
+
 def task_prompt(prompt: str | list[dict[str, Any]]) -> Any:
     """A string as is, or a conversation's last user turn (the rest is framing) as text; none raises."""
     if not isinstance(prompt, list):
@@ -56,7 +97,8 @@ def truncate_text(text: str, max_chars: int) -> str:
 @dataclass(slots=True)
 class Message:
     role: str  # "user", "assistant", "system", "tool"
-    content: str
+    # Text, or OpenAI content parts (text and base64 image parts) for an observation that carries screenshots.
+    content: str | list[dict[str, Any]]
     name: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
     tool_call_id: str | None = None
@@ -120,7 +162,7 @@ class Message:
         )
 
     @classmethod
-    def user(cls, content: str) -> "Message":
+    def user(cls, content: str | list[dict[str, Any]]) -> "Message":
         return cls(role="user", content=content)
 
     @classmethod
@@ -164,7 +206,10 @@ class Trajectory:
         """How an env states per-episode facts inside the prompt the model already reads."""
         for message in reversed(self.messages):
             if message.role == "user":
-                message.content += text
+                if isinstance(message.content, list):
+                    message.content = [*message.content, {"type": "text", "text": text}]
+                else:
+                    message.content += text
                 return
         raise ValueError("the trajectory has no user message to append to")
 
