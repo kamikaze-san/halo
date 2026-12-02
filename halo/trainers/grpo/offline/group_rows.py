@@ -2,11 +2,23 @@
 row per completion, carrying its group-relative advantage."""
 
 import logging
+from functools import partial
 from typing import Any
 
+from datasets import Features, Sequence, Value
+from datasets import Image as ImageFeature
+
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
+from halo.data.pipeline.preferences import PROMPT_OVERLAP_COLUMN
+from halo.data.pipeline.prompt_completion import (
+    render_prompt_completions,
+    tokenize_completions_jointly,
+    tokenize_prompt_completions,
+)
+from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
 from halo.data.turn_markers import resolve_eos_token_ids
+from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
+from halo.data.vlm_render import extract_conversation_images, render_vlm_text
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.objective.advantages import compute_group_advantages
@@ -72,24 +84,117 @@ def tokenize_offline_grpo_rows(
     return columns
 
 
-def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class, model_config, generation_config):
+# Pinned like the SMPO and DPO VLM schemas: a map shard of text-only rows would infer ``images`` as ``List(null)``, and
+# the Image feature hands PIL objects back to the collator, so no pixel tensor reaches the Arrow cache.
+VLM_OFFLINE_GRPO_FEATURES = Features(
+    {
+        "prompt_text": Value("string"),
+        PROMPT_OVERLAP_COLUMN: Value("int64"),
+        "images": Sequence(ImageFeature()),
+        "completion_input_ids": Sequence(Value("int64")),
+        "group_id": Value("int64"),
+        "group_size": Value("int64"),
+        "advantage": Value("float64"),
+    }
+)
+
+
+def split_vlm_offline_grpo_row(
+    prompt: Any, completions: list[Any], images: Any, subject: str
+) -> tuple[list[dict[str, Any]], list, list[list[dict[str, Any]]]]:
+    """A stored group to prompt history, PIL images and each completion's history. Images may sit only in the prompt,
+    the region every completion shares; ``subject`` names the row in that refusal."""
+    prompt_history, pil_images = extract_conversation_images(normalize_vlm_conversation(prompt, images))
+    completion_histories = []
+    for position, completion in enumerate(completions):
+        history, completion_images = extract_conversation_images(completion)
+        if completion_images:
+            raise ValueError(
+                f"{subject} carries images inside completion {position}: completions must be text-only "
+                f"(images belong in the prompt, which every completion of the group shares)."
+            )
+        completion_histories.append(history)
+    return prompt_history, pil_images, completion_histories
+
+
+def tokenize_vlm_offline_grpo_rows(
+    batch: dict[str, list],
+    indices: list[int],
+    *,
+    processing_class: Any,
+    max_completion_length: int | None,
+    advantage_method: str,
+    best_completion_emphasis: float | str,
+    eos_token_ids: frozenset[int] = frozenset(),
+    drop_degenerate_groups: bool = False,
+) -> dict[str, list]:
+    """:func:`tokenize_offline_grpo_rows` for image groups. The prompt stays text plus PIL images for the collator, which
+    runs the processor per batch and refuses an over-length prompt (cutting expanded image placeholders would desync
+    them from the pixels), so no ``max_prompt_length`` applies here. Completions are tokenized jointly with the prompt
+    text; ``PROMPT_OVERLAP_COLUMN`` records how many of the prompt's last tokens moved into them."""
+    tokenizer = resolve_tokenizer(processing_class)
+    columns = {name: [] for name in VLM_OFFLINE_GRPO_FEATURES}
+    raw_image_column = next((column for column in VLM_RAW_IMAGE_COLUMNS if column in batch), None)
+    for position, idx in enumerate(indices):
+        completions_list, rewards_list = batch["completions"][position], batch["rewards"][position]
+        if len(completions_list) != len(rewards_list):
+            raise ValueError(
+                f"Offline GRPO row {idx}: {len(completions_list)} completions but "
+                f"{len(rewards_list)} rewards — each completion needs exactly one reward "
+                f"(silent zip truncation would train on mispaired advantages and record a "
+                f"wrong group_size)."
+            )
+        if drop_degenerate_groups and (len(rewards_list) < 2 or max(rewards_list) == min(rewards_list)):
+            continue
+        advantages_list = compute_group_advantages(rewards_list, advantage_method, best_completion_emphasis)
+        images = batch[raw_image_column][position] if raw_image_column else None
+        prompt_history, pil_images, completion_histories = split_vlm_offline_grpo_row(
+            batch["prompt"][position], completions_list, images, f"Offline GRPO row {idx}"
+        )
+        prompt_text, completion_texts = render_prompt_completions(
+            partial(render_vlm_text, processing_class),
+            prompt_history,
+            [("completions", history) for history in completion_histories],
+        )
+        completion_ids_list, prompt_overlap = tokenize_completions_jointly(
+            prompt_text,
+            completion_texts,
+            tokenizer,
+            max_completion_length=max_completion_length,
+            eos_token_ids=eos_token_ids,
+        )
+        for completion_ids, advantage in zip(completion_ids_list, advantages_list, strict=True):
+            columns["prompt_text"].append(prompt_text)
+            columns[PROMPT_OVERLAP_COLUMN].append(prompt_overlap)
+            columns["images"].append(pil_images)
+            columns["completion_input_ids"].append(completion_ids)
+            columns["group_id"].append(idx)
+            columns["group_size"].append(len(completions_list))
+            columns["advantage"].append(advantage)
+    return columns
+
+
+def tokenize_offline_splits(
+    train_dataset, eval_dataset, args, processing_class, model_config, generation_config, *, is_vlm: bool = False
+):
     num_proc = resolve_map_num_proc(args.dataset_num_proc)
     # In fn_kwargs, not closed over: the map fn must stay picklable, and the cache key fingerprints fn_kwargs.
     tokenize_kwargs = {
         "processing_class": processing_class,
-        "max_prompt_length": args.max_prompt_length,
         "max_completion_length": args.max_completion_length,
         "advantage_method": args.advantage_method,
         "best_completion_emphasis": args.best_completion_emphasis,
         "eos_token_ids": resolve_eos_token_ids(resolve_tokenizer(processing_class), model_config, generation_config),
         "drop_degenerate_groups": args.drop_degenerate_groups,
     }
+    if not is_vlm:  # a VLM prompt is never truncated (the collator refuses an over-length one)
+        tokenize_kwargs["max_prompt_length"] = args.max_prompt_length
 
     def tokenize_split(dataset, split: str):
         num_groups_in = len(dataset) if args.drop_degenerate_groups else 0
         tokenized = coordinated_map(
             dataset,
-            tokenize_offline_grpo_rows,
+            tokenize_vlm_offline_grpo_rows if is_vlm else tokenize_offline_grpo_rows,
             num_proc=num_proc,
             remove_columns=dataset.column_names,
             desc=f"Tokenizing and expanding {split} dataset",
@@ -97,6 +202,7 @@ def tokenize_offline_splits(train_dataset, eval_dataset, args, processing_class,
             batch_size=32,
             with_indices=True,
             fn_kwargs=tokenize_kwargs,
+            **({"features": VLM_OFFLINE_GRPO_FEATURES} if is_vlm else {}),
         )
         verify_degenerate_drop(args, tokenized, num_groups_in, split)
         return tokenized

@@ -4,8 +4,13 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+import torch.nn.functional as F
+from transformers import ProcessorMixin
 from trl.trainer.utils import pad
 
+from halo.data.chat_render import lacks_emitted_bos
+from halo.data.pipeline.preferences import PROMPT_OVERLAP_COLUMN
+from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, run_vlm_processor
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -87,6 +92,64 @@ class OfflineGRPODataCollatorWithPadding:
         if has_ref_logps:
             output[REF_PER_TOKEN_LOGPS_COLUMN] = pad(ref_logps, padding_value=0)
 
+        return output
+
+
+@dataclass
+class OfflineGRPOVLMDataCollatorWithPadding(OfflineGRPODataCollatorWithPadding):
+    """Image groups. The prompt arrives as text plus PIL images, and the processor runs here, once per batch, so no pixel
+    tensor is stored in the dataset. Prompts left-pad and completions right-pad exactly as in the text collator; the
+    processor's extra tensors ride along: row-major ones (``pixel_values``, ``image_position_ids``, ...) as they come, and
+    the sequence-aligned ones (``mm_token_type_ids``) left-padded over the prompt and zero-extended over the completion
+    so they stay 1:1 with the joined row the trainer scores. A prompt is never truncated (cutting expanded image
+    placeholders would desync them from the pixels): an over-length one raises."""
+
+    processor: ProcessorMixin | None = None
+    max_prompt_length: int | None = None
+
+    def __post_init__(self):
+        if self.processor is None:
+            raise ValueError("OfflineGRPOVLMDataCollatorWithPadding requires a processor.")
+
+    def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
+        tokenizer = self.processor.tokenizer
+        # One call for the batch: a processor that pads images to the batch's largest cannot be concatenated per row.
+        encoded = run_vlm_processor(
+            self.processor,
+            [feature["prompt_text"] for feature in features],
+            [feature.get("images") or [] for feature in features],
+            padding=True,
+        )
+        real_tokens = encoded["attention_mask"].bool()
+        enriched: list[dict[str, Any]] = []
+        sequence_aligned: dict[str, list[torch.Tensor]] = {}
+        for row, feature in enumerate(features):
+            row_ids = encoded["input_ids"][row][real_tokens[row]]
+            prompt_length = row_ids.size(0) - feature[PROMPT_OVERLAP_COLUMN]
+            prompt_ids = row_ids[:prompt_length].tolist()
+            bos_prepended = lacks_emitted_bos(prompt_ids, tokenizer)
+            if bos_prepended:  # run_vlm_processor adds no specials: restored as on the text path
+                prompt_ids = [tokenizer.bos_token_id, *prompt_ids]
+            if self.max_prompt_length is not None and len(prompt_ids) > self.max_prompt_length:
+                raise ValueError(
+                    f"VLM prompt expands to {len(prompt_ids)} tokens, over max_prompt_length={self.max_prompt_length}. "
+                    f"VLM prompts cannot be truncated (cutting expanded image placeholder tokens desyncs them from "
+                    f"pixel_values); raise max_prompt_length or pre-filter over-length rows."
+                )
+            enriched.append({**feature, "prompt_input_ids": prompt_ids})
+            for key in encoded:
+                if key in SEQUENCE_ALIGNED_VISION_KEYS:
+                    aligned = encoded[key][row][real_tokens[row]][:prompt_length]
+                    if bos_prepended:  # keep 1:1 with prompt_input_ids (BOS is a text position: 0)
+                        aligned = torch.cat([aligned.new_zeros(1), aligned])
+                    sequence_aligned.setdefault(key, []).append(aligned)
+        output = super().__call__(enriched)
+        completion_width = output["completion_input_ids"].size(1)
+        for key, value in encoded.items():
+            if key not in ("input_ids", "attention_mask") and key not in SEQUENCE_ALIGNED_VISION_KEYS:
+                output[key] = value
+        for key, values in sequence_aligned.items():
+            output[key] = F.pad(pad(values, padding_value=0, padding_side="left"), (0, completion_width), value=0)
         return output
 
 

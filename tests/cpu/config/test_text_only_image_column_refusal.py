@@ -157,11 +157,6 @@ _CASES = {
     "grpo/online": (_run_online_grpo, {"prompt": ["2+2?"], "answer": ["4"]}, "RLVR Online GRPO"),
     "embedding": (_run_embedding, {"anchor": ["question"], "positive": ["answer"]}, "Embedding training"),
     "grpo/environmental": (_run_environmental_grpo, {"prompt": ["2+2?"], "answer": ["4"]}, "Environmental GRPO"),
-    "grpo/offline": (
-        _run_offline_grpo,
-        {"prompt": [_TEXT_TURNS], "completions": [[_TEXT_TURNS]], "rewards": [[1.0]]},
-        "Offline GRPO",
-    ),
     "classification": (_run_classification, {"prompt": [_TEXT_TURNS], "label": [0]}, "Classification"),
 }
 
@@ -187,6 +182,21 @@ def test_clean_text_dataset_still_reaches_training(case, tmp_path):
     runner, columns, _ = _CASES[case]
     with pytest.raises(_PastTheGuard):
         runner(tmp_path, _dataset(columns, None))
+
+
+# Offline GRPO trains on images when the checkpoint is multimodal (its own tests: tests/cpu/grpo/test_offline_grpo_vlm.py);
+# on a text checkpoint the shared run resolver refuses image data before the map that would drop the column.
+_OFFLINE_COLUMNS = {"prompt": [_TEXT_TURNS], "completions": [[_TEXT_TURNS]], "rewards": [[1.0]]}
+
+
+def test_offline_grpo_refuses_image_data_on_a_text_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match="is a text checkpoint, but this run declares image data"):
+        _run_offline_grpo(tmp_path, _dataset(_OFFLINE_COLUMNS, VLM_IMAGE_COLUMNS[0]))
+
+
+def test_offline_grpo_clean_text_dataset_still_reaches_training(tmp_path):
+    with pytest.raises(_PastTheGuard):
+        _run_offline_grpo(tmp_path, _dataset(_OFFLINE_COLUMNS, None))
 
 
 if __name__ == "__main__":

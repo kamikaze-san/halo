@@ -100,7 +100,10 @@ _EXPECTED = {
         "label_field": "'label'",
     },
     "OfflineGRPOScriptArguments": {
+        "freeze_vision_tower": "False",
         "generate_eval_examples": "True",
+        "max_pixels": "None",
+        "min_pixels": "None",
         "num_eval_examples": "50",
     },
     "OnlineGRPOScriptArguments": {

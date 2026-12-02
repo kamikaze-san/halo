@@ -559,6 +559,7 @@ def test_the_vision_arguments_contract_is_not_vacuous():
         "dpo.py",
         "kto.py",
         "smpo.py",
+        "offline.py",
         "reward_model.py",
         "self_distill.py",
         "teacher_distill.py",

@@ -41,6 +41,7 @@ from halo.data.collators.offline_grpo import (
     REF_PER_TOKEN_LOGPS_COLUMN,
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
+    OfflineGRPOVLMDataCollatorWithPadding,
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
@@ -71,6 +72,7 @@ from halo.trainers.grpo.offline.offline_rules import (
     reject_encoder_decoder,
     reject_offline_cp_options,
     reject_offline_pp_options,
+    reject_offline_vlm_options,
     reject_unsupported_reference_input,
     require_tokenizer,
     resolve_pp_max_length,
@@ -80,6 +82,31 @@ from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
+
+# Every batch key that is not a processor tensor; whatever else a collator adds is forwarded to the model.
+_TEXT_BATCH_KEYS = frozenset(
+    {
+        "prompt_input_ids",
+        "prompt_attention_mask",
+        "completion_input_ids",
+        "completion_attention_mask",
+        "group_id",
+        "group_size",
+        "advantage",
+        REF_PER_TOKEN_LOGPS_COLUMN,
+        "input_ids",
+        "attention_mask",
+        "labels",
+    }
+)
+
+
+def vision_scoring_kwargs(batch: dict[str, torch.Tensor]) -> dict[str, dict[str, torch.Tensor]]:
+    """The processor tensors an image batch carries (``pixel_values``, ``image_position_ids``, the joined-row
+    ``mm_token_type_ids``, ...), as ``{"vision": {...}}`` for ``_get_per_token_logps``; empty for a text batch, so a text
+    run calls the scorer exactly as before."""
+    extra = {key: value for key, value in batch.items() if key not in _TEXT_BATCH_KEYS}
+    return {"vision": extra} if extra else {}
 
 
 class OfflineGRPOTrainer(
@@ -135,8 +162,10 @@ class OfflineGRPOTrainer(
         ref_model: PreTrainedModel | nn.Module | None = None,
         parallelism_config: "ParallelismConfig" = None,
         save_sharded_ep: bool = False,
+        is_vlm: bool = False,
         **kwargs,
     ):
+        self.is_vlm = is_vlm
         resume_context_given = "resume_checkpoint" in kwargs
         self._init_reference_logps(
             resume_checkpoint=kwargs.pop("resume_checkpoint", None), resume_context_given=resume_context_given
@@ -156,6 +185,8 @@ class OfflineGRPOTrainer(
             active=self._precompute_reference,
             presharded=kwargs.get("dataset_presharded", False),
         )
+        if is_vlm:
+            reject_offline_vlm_options(args, parallelism_config, precompute_reference=self._precompute_reference)
         # Read by LogprobScoringMixin: CP always scores through the chunked sweep, PP refuses it.
         self._use_chunked_grpo_logprobs = args.use_chunked_grpo_logprobs or (
             parallelism_config is not None and parallelism_config.is_cp_mode
@@ -182,11 +213,16 @@ class OfflineGRPOTrainer(
             model=model,
         )
         model = dist_kwargs.pop("model")
-        data_collator = (
-            OfflineGRPOCPDataCollatorWithPadding(pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size)
-            if parallelism_config.is_cp_mode
-            else OfflineGRPODataCollatorWithPadding(pad_token_id=self.padding_value)
-        )
+        if is_vlm:
+            data_collator = OfflineGRPOVLMDataCollatorWithPadding(
+                pad_token_id=self.padding_value, processor=processing_class, max_prompt_length=args.max_prompt_length
+            )
+        elif parallelism_config.is_cp_mode:
+            data_collator = OfflineGRPOCPDataCollatorWithPadding(
+                pad_token_id=self.padding_value, cp_size=parallelism_config.cp_size
+            )
+        else:
+            data_collator = OfflineGRPODataCollatorWithPadding(pad_token_id=self.padding_value)
         keep_all_dataset_columns(
             args,
             "OfflineGRPODataCollatorWithPadding requires remove_unused_columns=False (it reads "
@@ -200,6 +236,7 @@ class OfflineGRPOTrainer(
             processing_class,
             getattr(model, "config", None),
             getattr(model, "generation_config", None),
+            is_vlm=is_vlm,
         )
 
         self.ref_model = self._kl_reference(model, ref_model, self.beta, self.parallelism_config, peft_config)
@@ -350,7 +387,8 @@ class OfflineGRPOTrainer(
         input_ids, attention_mask, logits_to_keep = self._joined_rows(inputs)
         completion_mask = inputs["completion_attention_mask"]
         advantages = inputs["advantage"]  # [B], pre-computed at tokenization (no gather needed)
-        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep)
+        vision = vision_scoring_kwargs(inputs)
+        logps = self._get_per_token_logps(model, input_ids, attention_mask, logits_to_keep, **vision)
 
         ref_logps = None
         if self.beta != 0.0:
@@ -360,7 +398,9 @@ class OfflineGRPOTrainer(
                     raise RuntimeError("Offline GRPO needs the checkpointed run-start reference on every row")
             else:
                 with torch.no_grad(), self._reference_policy() as reference:
-                    ref_logps = self._get_per_token_logps(reference, input_ids, attention_mask, logits_to_keep)
+                    ref_logps = self._get_per_token_logps(
+                        reference, input_ids, attention_mask, logits_to_keep, **vision
+                    )
         per_token_loss, sample_values = self._token_objective(
             logps, advantages, ref_logps, self._live_min_log_prob
         )  # [B, T]
@@ -423,11 +463,17 @@ class OfflineGRPOTrainer(
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1)
 
-    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
+    def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep, vision=None):
+        vision = vision or {}
+        if vision and not self._scores_full_logits:
+            raise ValueError(
+                "An image batch needs the full-logits scoring path (the chunked sweep and the pipeline scorer run the "
+                "backbone on ids and mask alone): leave use_chunked_grpo_logprobs off."
+            )
         if self._scores_full_logits:
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
-                input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
+                input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1, **vision
             ).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
 
@@ -495,7 +541,9 @@ class OfflineGRPOTrainer(
         if self._pp_runner is not None:
             return self._pp_score_reference_batch(batch)
         logps = self._get_per_token_logps(
-            self.ref_model if self.ref_model is not None else self.model, *self._joined_rows(batch)
+            self.ref_model if self.ref_model is not None else self.model,
+            *self._joined_rows(batch),
+            **vision_scoring_kwargs(batch),
         )
         return [
             values[valid.bool()].float().cpu()

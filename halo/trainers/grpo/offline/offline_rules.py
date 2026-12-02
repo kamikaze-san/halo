@@ -83,6 +83,29 @@ def resolve_pp_max_length(args, parallelism_config) -> int | None:
     return args.max_prompt_length + args.max_completion_length
 
 
+def reject_offline_vlm_options(args, parallelism_config, *, precompute_reference: bool) -> None:
+    """What an image run does not take yet, refused before any weights load: the CP and PP layouts (their collator and loss
+    adapters carry token tensors only), the chunked log-prob sweep (it runs the backbone on ids and mask alone), and a
+    run-start reference sweep (a full fine-tune at ``kl_beta > 0`` under EP). A PEFT run keeps its live reference, the
+    base with the adapter off, which scores the same pixels."""
+    if parallelism_config is not None and parallelism_config.is_cp_mode:
+        raise ValueError("Offline GRPO on images does not support context parallelism; drop context_parallel_size.")
+    if parallelism_config is not None and parallelism_config.is_pp_mode:
+        raise ValueError("Offline GRPO on images does not support pipeline parallelism; drop pipeline_parallel_size.")
+    if args.use_chunked_grpo_logprobs:
+        raise ValueError(
+            "use_chunked_grpo_logprobs is not supported on image rows yet: the chunked sweep runs the backbone on ids "
+            "and mask alone, so the pixels would never reach the model. Leave it off (the full-logits path scores "
+            "only the completion window)."
+        )
+    if precompute_reference:
+        raise ValueError(
+            "Offline GRPO on images does not support a run-start reference sweep (a full fine-tune with kl_beta > 0 "
+            "under expert parallelism). Train a PEFT adapter (the reference is the base with the adapter off) or set "
+            "kl_beta to 0."
+        )
+
+
 def reject_offline_cp_options(parallelism_config, ref_model, reference_mode: ReferenceMode) -> None:
     if parallelism_config is None or not parallelism_config.is_cp_mode:
         return
