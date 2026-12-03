@@ -22,6 +22,7 @@ import re
 import sys
 import types
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -373,3 +374,32 @@ def test_the_context_check_takes_the_episode_budget_where_it_binds_first(env_grp
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize("vlm_run", [False, True], ids=["text", "vision"])
+def test_the_served_template_probe_renders_a_vision_runs_text_in_parts_form(env_grpo_module, vlm_run):
+    """The server turns every string into a part list for a template that reads parts, and Gemma 4's adds a space after
+    a system turn in that form; a vision run's training re-render takes the same form."""
+    rendered = []
+
+    class Recording:
+        def apply_chat_template(self, messages, **kwargs):
+            rendered.append(messages)
+            return "prompt"
+
+        def __call__(self, text, **kwargs):
+            return {"input_ids": [1]}
+
+    def render_trainer_side(urls, trainer_prompt_ids, messages, efforts, rollout, **kwargs):
+        trainer_prompt_ids(efforts[0])
+        assert [m["content"] for m in messages] == ["Be brief.", "Probe."], "the server is sent the plain strings"
+
+    environment = SimpleNamespace(system_prompt="Be brief.")
+    run = AsyncRolloutConfig(rollout_thinking=False, rollout_server_configs=[{"url": "http://engine"}])
+    with (
+        mock.patch.object(env_grpo_module, "efforts_by_level", return_value={None: SimpleNamespace(level=None)}),
+        mock.patch.object(env_grpo_module, "verify_server_chat_template", side_effect=render_trainer_side),
+    ):
+        env_grpo_module.verify_served_template(run, environment, Recording(), vlm_run=vlm_run)
+    expected = [[{"type": "text", "text": "Be brief."}], [{"type": "text", "text": "Probe."}]]
+    assert [m["content"] for m in rendered[0]] == (expected if vlm_run else ["Be brief.", "Probe."])
