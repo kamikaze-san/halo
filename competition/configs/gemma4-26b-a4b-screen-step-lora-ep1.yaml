@@ -35,7 +35,7 @@ rollout_connection_timeout: 180.0
 request_timeout: 300.0
 episode_timeout: 900
 
-# --- Dataset (built by competition/data/build_screen_steps.py) ---
+# --- Dataset (competition/data/build_screen_steps.py --max-scroll-per-direction 50) ---
 dataset:
 - ./data/screen_steps/train.parquet
 prompt_field: prompt
