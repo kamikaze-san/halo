@@ -30,6 +30,7 @@ from halo.trainers.grpo.environmental.environmental_rules import (
     reject_straddling_train_groups,
     reject_unread_grpo_knobs,
     reject_unresolved_forced_closes,
+    reject_unsupported_image_environment,
     reject_unsupported_score_centering,
     reject_unverified_carried_reasoning,
     reject_vespo_loss,
@@ -46,6 +47,7 @@ from halo.trainers.grpo.environmental.row_order import LengthOrderedRowsMixin
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence, StepBatchMixin
 from halo.trainers.grpo.environmental.tool_call_watch import ToolCallParserWatch, build_tool_call_watch
 from halo.trainers.grpo.environmental.trajectory_tokenize import TrajectoryTokenizeMixin
+from halo.trainers.grpo.environmental.vision_rows import ImageRowEncoder, ImageRowScoringMixin
 from halo.trainers.grpo.grpo_rules import (
     reject_conflicting_maxrl,
     reject_inert_std_floor,
@@ -99,12 +101,13 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     ChunkedGRPOLogprobsMixin,
     RowSpanStashMixin,
     DecoupledCompletionsLogMixin,
+    ImageRowScoringMixin,
     DistributedTrainerMixin,
     GRPOTrainer,
 ):
     """Its environment is given as ``environment_config`` or ``environment_cls`` + ``environment_kwargs``."""
 
-    # The batches are built text-only: the build assembles a fixed set of text tensors.
+    # Token rows alone unless the environment observes images, which refuses the chunked sweep this flag guards.
     _SCORED_BATCHES_CARRY_IMAGES = False
 
     PP_REFUSAL = (
@@ -173,6 +176,10 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         self._configure_packed_microbatches()
         self._configure_score_centering()
         self._configure_loss_forward_weights()
+        if self._rollout_env.observes_images:
+            reject_unsupported_image_environment(self._rollout_env, self.async_config, self.parallelism_config)
+            self._image_rows = ImageRowEncoder(self.processing_class)
+            self._SCORED_BATCHES_CARRY_IMAGES = True
 
     @classmethod
     def declared_row_length(cls, training_config, *sources) -> int | None:

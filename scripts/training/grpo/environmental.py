@@ -55,12 +55,19 @@ from halo.data.render_columns import (
     render_column_checks_across_ranks,
 )
 from halo.data.vlm_detection import reject_image_columns
-from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
+from halo.entrypoints.data_setup import (
+    apply_vision_options,
+    load_script_datasets,
+    log_script_dataset_examples,
+    reject_image_environment_checkpoint,
+)
 from halo.entrypoints.model_setup import (
     apply_tokenizer_window,
     grpo_row_attn_implementation,
+    install_resolved_tokenizer,
     load_export_processor,
     load_model_and_tokenizer,
+    load_policy_model,
     log_model_info,
 )
 from halo.entrypoints.script import (
@@ -103,6 +110,7 @@ from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_unsupported_image_environment,
     reject_unsupported_score_centering,
     reject_whole_trajectory_render_of_rewritten_view,
 )
@@ -405,11 +413,16 @@ def main():
     parallelism_config = context.parallelism_config
 
     # The family's verdict, before the datasets, the load and the server preflights it would pay for first.
-    checkpoint_config, _ = probe_checkpoint(
+    checkpoint_config, vlm_checkpoint = probe_checkpoint(
         model_config.model_name_or_path,
         revision=model_config.model_revision,
         trust_remote_code=model_config.trust_remote_code,
     )
+    # An image environment takes the processor load; the trainer refuses the same options at construction.
+    observes_images = probe_env.observes_images
+    if observes_images:
+        reject_image_environment_checkpoint(checkpoint_config, vlm_checkpoint, model_config.model_name_or_path)
+        reject_unsupported_image_environment(probe_env, async_config, parallelism_config)
     reject_unsyncable_config(
         checkpoint_config,
         async_config.rollout_backend,
@@ -438,7 +451,13 @@ def main():
         checkpoint_config=checkpoint_config,
     )
     reject_unfit_on_policy_reference(model_config, grpo_config, parallelism_config)
-    model, tokenizer = load_model_and_tokenizer(context, grpo_config, model_config, args, attn_default=requested_attn)
+    if observes_images:
+        policy = load_policy_model(context, grpo_config, model_config, args, vlm_run=True, attn_default=requested_attn)
+        model, tokenizer, processing_class = policy.model, policy.tokenizer, policy.processing_class
+    else:
+        model, tokenizer = load_model_and_tokenizer(
+            context, grpo_config, model_config, args, attn_default=requested_attn
+        )
 
     # A trajectory is bounded by the context window, not max_completion_length: TRL reads it as the dr_grpo
     # normalization constant only.
@@ -447,7 +466,10 @@ def main():
     # The trainer raises on a trajectory past the window rather than truncating.
     tokenizer = apply_tokenizer_window(args, model, tokenizer, resolve_model_context_window(model, tokenizer))
 
+    processing_class = install_resolved_tokenizer(processing_class, tokenizer) if observes_images else tokenizer
+
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=observes_images)
     log_model_info(model, tokenizer)
 
     processed_ds = process_dataset(args, tokenizer, ds)
@@ -543,13 +565,14 @@ def main():
         # A trajectory accumulates every turn, so MFU would be reported against a length batches routinely exceed.
         max_seq_len=full_trajectory_tokens,
     )
-    export_processor = load_export_processor(model_config, args, tokenizer)
+    # An image run already holds the processor as its processing class, which is what an export carries.
+    export_processor = processing_class if observes_images else load_export_processor(model_config, args, tokenizer)
     trainer = DistributedAsyncEnvironmentalGRPOTrainer(
         model=model,
         args=grpo_config,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
-        processing_class=tokenizer,
+        processing_class=processing_class,
         peft_config=peft_config,
         ref_model=ref_model,
         callbacks=callbacks,

@@ -173,6 +173,7 @@ def _make_trainer_stub(tok):
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
         _rollout_env=engine_view_env(False),
+        _image_rows=None,
         _rows_over_cap=0,
     )
     # gpt-oss ships model_max_length as the unset sentinel, so _context_limit falls back to the config.
@@ -205,6 +206,7 @@ def test_per_turn_prompt_uses_engine_ids_verbatim():
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
         _rollout_env=engine_view_env(False),
+        _image_rows=None,
         _rows_over_cap=0,
     )
     stub.model = types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=131072))
@@ -384,6 +386,7 @@ def _turns_stub():
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
         _rollout_env=engine_view_env(False),
+        _image_rows=None,
         _rows_over_cap=0,
     )
     stub._render_messages_to_ids = lambda *a, **k: [1, 2, 3]
@@ -406,7 +409,7 @@ def test_old_logps_aligned_1to1_with_sampled_ids():
     rows = _turns_stub()._tokenize_trajectory_turns(RolloutResult(prompt="q", trajectory=traj))
 
     assert len(rows) == 2
-    for (_, comp, mask, old, _routing, _negative_only, _candidates), ids, lps in zip(
+    for (_, comp, mask, old, _routing, _negative_only, _candidates, _images), ids, lps in zip(
         rows, [[10, 11, 12], [20, 21]], [[-0.1, -0.2, -0.3], [-0.4, -0.5]], strict=True
     ):
         assert comp.tolist() == ids
@@ -453,6 +456,7 @@ def _render_stub(render):
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
         _rollout_env=engine_view_env(False),
+        _image_rows=None,
         _rows_over_cap=0,
         eos_token_id=2,
         pad_token_id=0,
@@ -676,7 +680,9 @@ def test_a_rewriting_view_drops_an_episode_with_a_turn_missing_its_sampled_ids()
 
 
 def test_the_trainer_refuses_one_render_of_a_rewritten_history():
-    rewriting, plain = (types.SimpleNamespace(rewrites_history_in_view=flag) for flag in (True, False))
+    rewriting, plain = (
+        types.SimpleNamespace(rewrites_history_in_view=flag, observes_images=False) for flag in (True, False)
+    )
     with pytest.raises(ValueError, match="train_on_sampled_tokens"):
         reject_whole_trajectory_render_of_rewritten_view(rewriting, train_on_sampled_tokens=False)
     reject_whole_trajectory_render_of_rewritten_view(rewriting, train_on_sampled_tokens=True)

@@ -142,6 +142,7 @@ def test_a_per_turn_row_carries_its_messages_candidates_and_a_missing_capture_is
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=K
         ),
         _carry_reasoning=False,
+        _image_rows=None,
         _rows_over_cap=0,
         _batch_errors=BatchBuildFence(),
         model=types.SimpleNamespace(config=types.SimpleNamespace(max_position_embeddings=131072)),

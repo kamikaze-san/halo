@@ -65,6 +65,7 @@ def _host():
             rollout_chat_template_kwargs={}, max_train_row_tokens=None, score_centering_top_k=None
         ),
         _carry_reasoning=False,
+        _image_rows=None,
         _rows_over_cap=0,
         _warned_once=set(),
         _is_correction=False,

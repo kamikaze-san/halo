@@ -58,6 +58,10 @@ class EnvironmentBase(ToolCallAccountingMixin, TurnRecoveryMixin, EffortProfiles
     # only per-turn training rows render what the engine saw.
     rewrites_history_in_view: bool = False
 
+    # Whether observations carry screenshots as image parts: the training run then loads the checkpoint's processor,
+    # builds each training row's pixel tensors from the turn's view and needs the engine's prompt ids.
+    observes_images: bool = False
+
     def __init__(
         self,
         max_turns: int | None = None,

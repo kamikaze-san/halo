@@ -189,6 +189,16 @@ def resolve_vlm_run(
     return is_vlm
 
 
+def reject_image_environment_checkpoint(checkpoint_config, vlm_checkpoint: bool, model_name_or_path: str) -> None:
+    """An environment that observes images needs a checkpoint with a vision path its family trains image rows on."""
+    if not vlm_checkpoint:
+        raise ValueError(
+            f"{model_name_or_path!r} is a text checkpoint, but the environment observes images, which the model would "
+            f"never see. Train a multimodal checkpoint."
+        )
+    _reject_family_image_rows(checkpoint_config, model_name_or_path)
+
+
 def reject_prefix_lm_image_preference(checkpoint_config, model_name_or_path: str, method: str) -> None:
     """Refuse an image preference run on a prefix-LM checkpoint (PaliGemma): its decoder needs ``token_type_ids``
     marking each completion as the causal suffix, and no vision preference collator writes them. TRL's calls the

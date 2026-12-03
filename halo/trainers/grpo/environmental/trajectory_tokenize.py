@@ -25,6 +25,7 @@ from halo.models.introspection.context_window import (
     resolve_model_context_window,
 )
 from halo.trainers.grpo.environmental.trajectory_spans import TemplateSpanError, locate_assistant_spans
+from halo.trainers.grpo.environmental.vision_rows import ImageRowEncoder, RowImages, view_images
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +49,7 @@ class TurnRow(NamedTuple):
     turn_routing: TurnRouting | None
     negative_only: bool = False
     candidates: CandidateLogprobs | None = None
+    images: RowImages | None = None
 
 
 def single_trajectory_row(tokenized: tuple[torch.Tensor, torch.Tensor, torch.Tensor]) -> list[TurnRow]:
@@ -65,6 +67,9 @@ def rollout_template_kwargs(rollout_kwargs: dict, reasoning_effort: str | None) 
 
 class TrajectoryTokenizeMixin:
     """A fatal row failure is recorded on the ``_batch_errors`` fence, never raised on one rank."""
+
+    # Set by the trainer for an environment that observes images; ``None`` = token rows alone.
+    _image_rows: ImageRowEncoder | None = None
 
     @cached_property
     def _rollout_env(self):
@@ -155,11 +160,11 @@ class TrajectoryTokenizeMixin:
                 else "SGLang needs no server flag for this — the ids are requested per call, so a "
                 "rollout that returned none usually means the engine errored or was killed mid-turn."
             )
-            if self._rollout_env.rewrites_history_in_view:
+            if self._image_rows is not None or self._rollout_env.rewrites_history_in_view:
                 self._invalidate_unrenderable_episode(
                     result,
-                    "a turn came back without sampled token ids, and the environment's view rewrites earlier turns, "
-                    f"so no render of the whole trajectory matches what the engine saw. {remedy}",
+                    "a turn came back without sampled token ids, and the environment's view rewrites earlier turns "
+                    f"or carries screenshots, so no render of the whole trajectory matches what the engine saw. {remedy}",
                 )
                 return single_trajectory_row(self._masked_trajectory_tensors())
             warn_once(
@@ -181,6 +186,11 @@ class TrajectoryTokenizeMixin:
             # Engine prompt ids first: a client re-render drifts on effort steering, tool schemas and channels.
             if m.prompt_token_ids:
                 prompt_ids = list(m.prompt_token_ids)
+            elif self._image_rows is not None:
+                self._invalidate_unrenderable_episode(
+                    result, "the engine returned no prompt_token_ids, and a client render expands no image tokens"
+                )
+                return single_trajectory_row(self._masked_trajectory_tensors())
             else:
                 # A template that rejects this prefix fails on one rank only: the episode is dropped, never raised.
                 try:
@@ -204,10 +214,18 @@ class TrajectoryTokenizeMixin:
                 len(m.token_ids),
                 "a template re-render drift",
             ):
-                rows.append(self._sampled_turn_row(m, prompt_ids))
+                images = None
+                if self._image_rows is not None:
+                    request = self._rollout_env.observation_view(messages[:idx])
+                    try:
+                        images = self._image_rows.encode(view_images(request), prompt_ids)
+                    except ValueError as e:  # never raised on one rank: the episode leaves the batch
+                        self._invalidate_unrenderable_episode(result, str(e))
+                        return single_trajectory_row(self._masked_trajectory_tensors())
+                rows.append(self._sampled_turn_row(m, prompt_ids, images))
         return rows or single_trajectory_row(self._masked_trajectory_tensors())
 
-    def _sampled_turn_row(self, message, prompt_ids: list[int]) -> TurnRow:
+    def _sampled_turn_row(self, message, prompt_ids: list[int], images: RowImages | None = None) -> TurnRow:
         """All ids trained, with sampling log-probs where the engine returned one per id and routing under
         ``routing_replay='rollout'`` (a malformed payload recorded, so the raise stays rank-uniform)."""
         completion = list(message.token_ids)
@@ -231,6 +249,7 @@ class TrajectoryTokenizeMixin:
             turn_routing=turn_routing,
             negative_only=message.untrainable,
             candidates=message.candidates,
+            images=images,
         )
 
     def _tokenize_trajectory(self, result: RolloutResult) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:

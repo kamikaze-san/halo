@@ -42,12 +42,37 @@ def reject_unverified_carried_reasoning(env, rollout_backend: str) -> None:
 def reject_whole_trajectory_render_of_rewritten_view(env, train_on_sampled_tokens: bool) -> None:
     """An environment whose view rewrites earlier turns shows each turn a prompt that is no prefix of the next one's, so
     one render of the whole trajectory would train turns on context the engine never sent."""
-    if env.rewrites_history_in_view and not train_on_sampled_tokens:
+    if (env.rewrites_history_in_view or env.observes_images) and not train_on_sampled_tokens:
+        cause = "carries screenshots" if env.observes_images else "rewrites earlier turns in each turn's prompt"
         raise ValueError(
-            f"{type(env).__name__} rewrites earlier turns in each turn's prompt, so only per-turn training rows "
+            f"{type(env).__name__} {cause}, so only per-turn training rows on the engine's own prompt ids "
             "match what the engine saw: set train_on_sampled_tokens: true (a vLLM server also needs "
             "--return-tokens-as-token-ids)."
         )
+
+
+def reject_unsupported_image_environment(env, async_config, parallelism_config) -> None:
+    """What a run on an image environment does not take yet, each of which would score a row without its pixels or on
+    token ids the pixels do not line up with. Refused before any weights load."""
+    if not env.observes_images:
+        return
+    reasons = []
+    if async_config.rollout_backend != VLLM_BACKEND:
+        reasons.append("rollout_backend other than vllm (only vLLM's prompt ids of an image request are read)")
+    if async_config.use_chunked_grpo_logprobs:
+        reasons.append("use_chunked_grpo_logprobs (the chunked sweep runs the backbone on ids and mask alone)")
+    if async_config.packed_microbatch_tokens is not None:
+        reasons.append("packed_microbatch_tokens (a packed row carries token tensors only)")
+    if async_config.routing_replay == "rollout":
+        reasons.append("routing_replay: rollout (the engine's routing mask is unverified on image rows)")
+    if async_config.isr_engine_reference:
+        reasons.append("isr_engine_reference (the engine re-score sends token ids without the images)")
+    if parallelism_config.is_cp_mode or parallelism_config.is_pp_mode:
+        reasons.append("context or pipeline parallelism (their forwards carry token tensors only)")
+    if parallelism_config.is_tp_mode or parallelism_config.is_expert_tp_mode:
+        reasons.append("tensor or expert-tensor parallelism (the group's re-sync of image rows is unverified)")
+    if reasons:
+        raise ValueError(f"{type(env).__name__} observes images, which does not support: {'; '.join(reasons)}.")
 
 
 def reject_straddling_train_groups(
