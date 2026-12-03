@@ -109,6 +109,22 @@ def apply_image_pixel_bounds(processor, min_pixels: int | None, max_pixels: int 
     )
 
 
+def apply_image_soft_tokens(processor, max_soft_tokens: int | None) -> None:
+    """On the loaded processor, as :func:`apply_image_pixel_bounds`. Raises ``ValueError`` on a processor that resizes
+    to no token budget, and on a budget the processor does not support."""
+    if max_soft_tokens is None:
+        return
+    image_processor = getattr(processor, "image_processor", None)
+    if not hasattr(image_processor, "max_soft_tokens"):
+        raise ValueError(
+            f"image_max_soft_tokens sets a token-budget image processor's budget (Gemma 4), and "
+            f"{type(image_processor).__name__} has none, so it would ignore it. Drop it for this model."
+        )
+    image_processor.max_soft_tokens = max_soft_tokens
+    # The processor checks its budget only when it runs.
+    image_processor(images=[Image.new("RGB", (64, 64))], return_tensors="pt")
+
+
 def run_vlm_processor(processor, texts, row_images, **overrides):
     """``add_special_tokens=False``, as the render carries them. ``row_images`` holds one image list per text: Gemma
     3/4 read a flat list as one text's images and refuse a batch. A ``StopIteration`` (placeholder vs image count

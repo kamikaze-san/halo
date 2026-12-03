@@ -1,7 +1,9 @@
 # Environmental GRPO with screenshots: Gemma 4 26B-A4B on screen_step, attention LoRA, one trainer GPU beside one
 # vLLM server GPU. A pilot configuration: it has not run on GPUs.
 # Serve with: --moe-backend triton --weight-transfer-config '{"backend":"nccl"}' --return-tokens-as-token-ids
-#   --logprobs-mode processed_logprobs --enable-prefix-caching, on the patched vllm-server image.
+#   --logprobs-mode processed_logprobs --enable-prefix-caching --mm-processor-kwargs '{"max_soft_tokens": 1120}'
+#   (the budget of image_max_soft_tokens below; evaluate on a server launched the same way), on the patched
+#   vllm-server image.
 # Launch: CUDA_VISIBLE_DEVICES=0 python scripts/training/grpo/environmental.py <this config>
 
 # --- Model ---
@@ -13,6 +15,7 @@ lora_alpha: 32
 # Language model attention only: the vision tower's wrapped projections share these names and cannot take LoRA.
 lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)'
 moe_balancing: none
+image_max_soft_tokens: 1120      # screenshots at four times the release default of 280
 
 # --- Environment ---
 environment_type: screen_step

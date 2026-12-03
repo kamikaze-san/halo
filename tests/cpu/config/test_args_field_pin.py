@@ -77,6 +77,7 @@ _EXPECTED = {
     },
     "DPOScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "generate_eval_examples": "True",
@@ -88,11 +89,16 @@ _EXPECTED = {
     "EnvironmentalGRPOScriptArguments": {
         "answer_field": "'answer'",
         "context_fields": "None",
+        "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
+        "max_pixels": "None",
         "max_prompt_length": "None",
+        "min_pixels": "None",
         "prompt_field": "'prompt'",
     },
     "KTOScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "completion_field": "'completion'",
@@ -101,6 +107,7 @@ _EXPECTED = {
     },
     "OfflineGRPOScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "generate_eval_examples": "True",
         "max_pixels": "None",
         "min_pixels": "None",
@@ -148,12 +155,14 @@ _EXPECTED = {
     },
     "RewardScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "images_field": "None",
     },
     "SFTScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "allow_cross_document_linear_attention": "False",
@@ -181,6 +190,7 @@ _EXPECTED = {
     },
     "SMPOScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "generate_eval_examples": "True",
@@ -188,6 +198,7 @@ _EXPECTED = {
     },
     "SelfDistillScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "assistant_message_template": "None",
@@ -217,6 +228,7 @@ _EXPECTED = {
     },
     "TeacherDistillScriptArguments": {
         "freeze_vision_tower": "False",
+        "image_max_soft_tokens": "None",
         "max_pixels": "None",
         "min_pixels": "None",
         "assistant_message_template": "None",

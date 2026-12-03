@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """The image-run options of the scripts with a vision path: which parameters ``freeze_vision_tower`` holds on every
-composite, what ``min_pixels`` / ``max_pixels`` do to a real image processor, and what each refuses."""
+composite, what ``min_pixels`` / ``max_pixels`` and ``image_max_soft_tokens`` do to a real image processor, and what each
+refuses."""
 
 import json
 from types import SimpleNamespace
@@ -12,7 +13,7 @@ from PIL import Image
 from transformers import Gemma4ImageProcessor, Qwen2VLImageProcessor
 
 from halo.configs.sft import SFTScriptArguments
-from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.data.vlm_render import apply_image_pixel_bounds, apply_image_soft_tokens
 from halo.entrypoints.data_setup import apply_vision_options
 from halo.models.introspection.module_tree import backbone_with_layers, media_module_names
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_VLM_FAMILIES, TINY_QWEN3_VL_FAMILY, tiny_family_model
@@ -21,7 +22,15 @@ _COMPOSITES = {**TINY_MOE_VLM_FAMILIES, "qwen3_vl": TINY_QWEN3_VL_FAMILY}
 
 
 def _options(**overrides) -> SimpleNamespace:
-    return SimpleNamespace(**{"freeze_vision_tower": False, "min_pixels": None, "max_pixels": None, **overrides})
+    return SimpleNamespace(
+        **{
+            "freeze_vision_tower": False,
+            "min_pixels": None,
+            "max_pixels": None,
+            "image_max_soft_tokens": None,
+            **overrides,
+        }
+    )
 
 
 def _no_adapters() -> SimpleNamespace:
@@ -130,12 +139,44 @@ def test_bounds_left_unset_touch_nothing():
     apply_image_pixel_bounds(SimpleNamespace(), None, None)
 
 
+def _soft_tokens(processing) -> int:
+    image = Image.fromarray((np.random.RandomState(0).rand(720, 1013, 3) * 255).astype("uint8"))
+    return int(processing.image_processor(images=[image], return_tensors="pt")["num_soft_tokens_per_image"].sum())
+
+
+def test_a_larger_budget_gives_each_image_more_tokens_and_the_export_carries_it(tmp_path):
+    processing = SimpleNamespace(image_processor=Gemma4ImageProcessor())
+    before = _soft_tokens(processing)
+    apply_vision_options(
+        _options(image_max_soft_tokens=1120), torch.nn.Linear(1, 1), _no_adapters(), processing, is_vlm=True
+    )
+    assert before <= 280 < 560 < _soft_tokens(processing) <= 1120
+    processing.image_processor.save_pretrained(tmp_path)
+    assert _soft_tokens(SimpleNamespace(image_processor=Gemma4ImageProcessor.from_pretrained(tmp_path))) > 560
+
+
+def test_an_unsupported_budget_is_refused():
+    with pytest.raises(ValueError, match="max_soft_tokens"):
+        apply_image_soft_tokens(SimpleNamespace(image_processor=Gemma4ImageProcessor()), 1000)
+
+
+def test_a_processor_without_a_budget_refuses_it():
+    with pytest.raises(ValueError, match="would ignore it"):
+        apply_image_soft_tokens(_image_processing(), 1120)
+
+
+def test_a_text_run_refuses_a_budget():
+    with pytest.raises(ValueError, match="takes the text data path"):
+        apply_vision_options(_options(image_max_soft_tokens=1120), None, _no_adapters(), None, is_vlm=False)
+
+
 @pytest.mark.parametrize(
     ("overrides", "match"),
     [
         ({"min_pixels": 0}, "min_pixels"),
         ({"max_pixels": 1.5}, "max_pixels"),
         ({"min_pixels": 9, "max_pixels": 3}, "over"),
+        ({"image_max_soft_tokens": 0}, "image_max_soft_tokens"),
     ],
 )
 def test_the_arguments_refuse_a_bad_bound(overrides, match):

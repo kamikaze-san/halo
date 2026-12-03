@@ -38,7 +38,7 @@ from halo.data.sources.token_mix import (
 from halo.data.sources.token_shards import TokenShards, fetch_s3_token_folder
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_IMAGE_COLUMNS, dataset_declares_images_across_ranks, is_vlm_run_across_ranks
-from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.data.vlm_render import apply_image_pixel_bounds, apply_image_soft_tokens
 from halo.distributed.fsdp import fsdp2_param_groups
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import is_accelerate_fsdp_launch
@@ -189,14 +189,21 @@ def resolve_vlm_run(
     return is_vlm
 
 
-def reject_image_environment_checkpoint(checkpoint_config, vlm_checkpoint: bool, model_name_or_path: str) -> None:
-    """An environment that observes images needs a checkpoint with a vision path its family trains image rows on."""
+def resolve_environment_vlm_run(
+    observes_images: bool, checkpoint_config, vlm_checkpoint: bool, model_name_or_path: str
+) -> bool:
+    """Whether an environmental run takes the VLM load: exactly when its environment observes images, as its datasets
+    carry no image column to decide by. Raises for such an environment on a checkpoint with no vision path its family
+    trains image rows on."""
+    if not observes_images:
+        return False
     if not vlm_checkpoint:
         raise ValueError(
             f"{model_name_or_path!r} is a text checkpoint, but the environment observes images, which the model would "
             f"never see. Train a multimodal checkpoint."
         )
     _reject_family_image_rows(checkpoint_config, model_name_or_path)
+    return True
 
 
 def reject_prefix_lm_image_preference(checkpoint_config, model_name_or_path: str, method: str) -> None:
@@ -380,6 +387,10 @@ def apply_vision_options(args, model, model_config, processing_class, *, is_vlm:
         if not is_vlm:
             raise ValueError("min_pixels / max_pixels bound images, and this run takes the text data path.")
         apply_image_pixel_bounds(processing_class, args.min_pixels, args.max_pixels)
+    if args.image_max_soft_tokens is not None:
+        if not is_vlm:
+            raise ValueError("image_max_soft_tokens sizes images, and this run takes the text data path.")
+        apply_image_soft_tokens(processing_class, args.image_max_soft_tokens)
     if args.freeze_vision_tower:
         if model_config.use_peft:
             raise ValueError(

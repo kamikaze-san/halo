@@ -59,7 +59,7 @@ from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
     log_script_dataset_examples,
-    reject_image_environment_checkpoint,
+    resolve_environment_vlm_run,
 )
 from halo.entrypoints.model_setup import (
     apply_tokenizer_window,
@@ -419,9 +419,10 @@ def main():
         trust_remote_code=model_config.trust_remote_code,
     )
     # An image environment takes the processor load; the trainer refuses the same options at construction.
-    observes_images = probe_env.observes_images
-    if observes_images:
-        reject_image_environment_checkpoint(checkpoint_config, vlm_checkpoint, model_config.model_name_or_path)
+    is_vlm = resolve_environment_vlm_run(
+        probe_env.observes_images, checkpoint_config, vlm_checkpoint, model_config.model_name_or_path
+    )
+    if is_vlm:
         reject_unsupported_image_environment(probe_env, async_config, parallelism_config)
     reject_unsyncable_config(
         checkpoint_config,
@@ -451,8 +452,10 @@ def main():
         checkpoint_config=checkpoint_config,
     )
     reject_unfit_on_policy_reference(model_config, grpo_config, parallelism_config)
-    if observes_images:
-        policy = load_policy_model(context, grpo_config, model_config, args, vlm_run=True, attn_default=requested_attn)
+    if is_vlm:
+        policy = load_policy_model(
+            context, grpo_config, model_config, args, vlm_run=is_vlm, attn_default=requested_attn
+        )
         model, tokenizer, processing_class = policy.model, policy.tokenizer, policy.processing_class
     else:
         model, tokenizer = load_model_and_tokenizer(
@@ -466,10 +469,10 @@ def main():
     # The trainer raises on a trajectory past the window rather than truncating.
     tokenizer = apply_tokenizer_window(args, model, tokenizer, resolve_model_context_window(model, tokenizer))
 
-    processing_class = install_resolved_tokenizer(processing_class, tokenizer) if observes_images else tokenizer
+    processing_class = install_resolved_tokenizer(processing_class, tokenizer) if is_vlm else tokenizer
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=observes_images)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=is_vlm)
     log_model_info(model, tokenizer)
 
     processed_ds = process_dataset(args, tokenizer, ds)
@@ -566,7 +569,7 @@ def main():
         max_seq_len=full_trajectory_tokens,
     )
     # An image run already holds the processor as its processing class, which is what an export carries.
-    export_processor = processing_class if observes_images else load_export_processor(model_config, args, tokenizer)
+    export_processor = processing_class if is_vlm else load_export_processor(model_config, args, tokenizer)
     trainer = DistributedAsyncEnvironmentalGRPOTrainer(
         model=model,
         args=grpo_config,

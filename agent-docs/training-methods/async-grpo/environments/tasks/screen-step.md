@@ -42,7 +42,7 @@ The model replies with one JSON object, `{"thought": ..., "action": {...}}`. A c
 |---|---|
 | A multimodal checkpoint whose processor returns `pixel_values`, `image_position_ids` and `num_soft_tokens_per_image` (Gemma 4) | The one image layout the trainer carries |
 | `rollout_backend: vllm` with `--return-tokens-as-token-ids`, and `train_on_sampled_tokens: true` | A client render expands no image tokens |
-| The server and the trainer on the same processor settings | An episode whose engine prompt holds another number of image tokens than the trainer expands leaves the batch |
+| The server and the trainer on the same processor settings: with `image_max_soft_tokens: N`, a vLLM server launched with `--mm-processor-kwargs '{"max_soft_tokens": N}'` | An episode whose engine prompt holds another number of image tokens than the trainer expands leaves the batch |
 
 Refused at startup: `use_chunked_grpo_logprobs`, `packed_microbatch_tokens`, `routing_replay: rollout`, `isr_engine_reference`, and context, pipeline, tensor or expert-tensor parallelism.
 

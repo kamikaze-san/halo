@@ -394,7 +394,12 @@ def main():
         reject_non_default_args("Halo SFT on a pre-processed dataset", sft_config, "eval_packing")
         # Baked images keep the geometry they were baked at.
         reject_non_default_args(
-            "Halo SFT on a pre-processed dataset", args, "tree_packing", "min_pixels", "max_pixels"
+            "Halo SFT on a pre-processed dataset",
+            args,
+            "tree_packing",
+            "min_pixels",
+            "max_pixels",
+            "image_max_soft_tokens",
         )
 
     # Before the model load, which needs the checkpoint's processor only for an image run: a multimodal checkpoint

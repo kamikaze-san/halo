@@ -491,10 +491,25 @@ class VisionTrainingArguments(ValidatedConfig):
             "the tokens each image costs. Exported with the processor."
         },
     )
+    image_max_soft_tokens: int | None = field(
+        default=None,
+        metadata={
+            "help": "Image run: soft tokens per image, for a processor that resizes to a token budget (Gemma 4: 70, 140, "
+            "280, 560 or 1120). Exported with the processor; a rollout server must be launched on the same budget."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
-        require_int(type(self).__name__, ge=1, **present(min_pixels=self.min_pixels, max_pixels=self.max_pixels))
+        require_int(
+            type(self).__name__,
+            ge=1,
+            **present(
+                min_pixels=self.min_pixels,
+                max_pixels=self.max_pixels,
+                image_max_soft_tokens=self.image_max_soft_tokens,
+            ),
+        )
         if self.min_pixels is not None and self.max_pixels is not None and self.min_pixels > self.max_pixels:
             raise ValueError(f"min_pixels={self.min_pixels} is over max_pixels={self.max_pixels}.")
 

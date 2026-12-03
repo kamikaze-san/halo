@@ -65,7 +65,11 @@ def _full(grad: torch.Tensor) -> torch.Tensor:
 
 def _apply_options(model, *, freeze: bool, peft: bool = False, is_vlm: bool = True, targets=None) -> None:
     apply_vision_options(
-        type("Options", (), {"freeze_vision_tower": freeze, "min_pixels": None, "max_pixels": None}),
+        type(
+            "Options",
+            (),
+            {"freeze_vision_tower": freeze, "min_pixels": None, "max_pixels": None, "image_max_soft_tokens": None},
+        ),
         model,
         type("ModelArgs", (), {"use_peft": peft, "lora_target_modules": targets}),
         None,

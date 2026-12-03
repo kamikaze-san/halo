@@ -31,7 +31,9 @@ SYSTEM_PROMPT = (
     '{"name":"keyboard_type","text":"..."} (types into the field that has the text cursor; if no field has it yet, '
     "click the field first), "
     '{"name":"keyboard_press","key":"Enter"}, {"name":"goto","url":"https://..."}, '
-    '{"name":"send_msg_to_user","text":"[ANSWER] ..."} (only when the task is finished). Keep the thought under 30 words.'
+    '{"name":"send_msg_to_user","text":"[ANSWER] ..."} (only when the task is finished). Keep the thought under 30 words. '
+    '"action" is always a JSON object with a "name" key, never a string, and the action\'s other fields go inside that '
+    'object: {"thought": "<short reasoning>", "action": {"name": "<action name>", "<field>": "<value>"}}.'
 )
 
 _ACTION_ALIASES = {"scroll_at": "scroll"}

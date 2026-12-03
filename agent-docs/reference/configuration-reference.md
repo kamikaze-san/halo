@@ -429,7 +429,7 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `teacher_model_revision` | `str \| None` | `None` | Hub revision for the teacher. It is usually a different repo from the student, so it cannot share `model_revision` (one repo's commit sent to another 404s). `None` = the teacher repo's `main`. |
 | `conversation_field` | `str` | `"messages"` | Dataset field with conversations; a null or blank value is refused. |
 | `images_field` | `str \| None` | `None` | VLM only: image column injected into the first user turn (same semantics as the [SFT field](#sftscriptarguments)). |
-| `freeze_vision_tower`, `min_pixels`, `max_pixels` | | | As the [SFT fields](#sftscriptarguments). |
+| `freeze_vision_tower`, `min_pixels`, `max_pixels`, `image_max_soft_tokens` | | | As the [SFT fields](#sftscriptarguments). |
 | `system_prompt` | `str \| None` | `None` | System prompt if none in dialogue. |
 | `model_supports_system_role` | `bool` | `True` | If `False`, system prompt is prepended to the first user message. |
 | `train_on_completions_only` | `bool` | `True` | Mask prompt tokens, train only on assistant completions (text and VLM paths alike). |
@@ -607,6 +607,7 @@ Base shared by all training scripts, mixing in `TorchProfilerArguments` (`enable
 | `images_field` | `str \| None` | `None` | VLM only: image column (HF `Image`, single or list) injected into the first user turn — hub datasets that keep images outside the conversation (FineVision/the_cauldron/Docmatix) train without preprocessing. Setting it declares the run VLM on a multimodal checkpoint, before the dataset is probed ([declaration rules](../data/dataset-formats.md#sft-vlm)). |
 | `freeze_vision_tower` | `bool` | `False` | Freeze a multimodal checkpoint's vision and audio towers and their projectors, training the text tower on image data. Refused with adapters and on a checkpoint with no tower ([Vision-language models](../training-methods/sft.md#vision-language-models)). Mixed image and text rows need it only under accelerate-managed FSDP2, or beside a frozen input embedding with gradient checkpointing off ([Shard groups](../parallelism/data-parallelism.md#shard-groups)). |
 | `min_pixels` / `max_pixels` | `int \| None` | `None` | Image run: bounds on the pixels per image, for a processor that resizes by pixel count; others refuse them, as does a pre-processed dataset. Exported with the processor. |
+| `image_max_soft_tokens` | `int \| None` | `None` | Image run: soft tokens per image, for a processor that resizes to a token budget (Gemma 4: 70, 140, 280, 560 or 1120); others refuse it, as does a pre-processed dataset. Exported with the processor. |
 | `system_prompt` | `str \| None` | `None` | System prompt if none in dialogue. |
 | `train_on_completions_only` | `bool` | `True` | Train only on assistant completions, masking prompt tokens. |
 | `train_on_last_assistant_only` | `bool` | `False` | Train only on the last assistant message. Requires `train_on_completions_only=True`. |
@@ -717,7 +718,7 @@ These extend `CommonScriptArguments` with minimal additions:
 
 | Class | Source | Extra Fields |
 |-------|--------|-------------|
-| `SMPOScriptArguments` | `halo/configs/preference.py` | `generate_eval_examples` (`True`), `num_eval_examples` (`50`), and the [vision fields](#sftscriptarguments) `freeze_vision_tower`, `min_pixels`, `max_pixels`, as on DPO, KTO and reward below |
+| `SMPOScriptArguments` | `halo/configs/preference.py` | `generate_eval_examples` (`True`), `num_eval_examples` (`50`), and the [vision fields](#sftscriptarguments) `freeze_vision_tower`, `min_pixels`, `max_pixels`, `image_max_soft_tokens`, as on DPO, KTO and reward below |
 | `DPOScriptArguments` | `halo/configs/preference.py` | `generate_eval_examples` (`True`), `num_eval_examples` (`50`), `generation_max_prompt_length` (`512`) — bounds the eval-time generation dataset only, refused off its default with `generate_eval_examples` off; DPO has no training-side prompt cap — and `images_field` (`None`) — VLM only: image column renamed to the `images` spelling TRL's vision probe reads, ahead of the dispatch |
 | `OfflineGRPOScriptArguments` | `halo/configs/grpo_offline.py` | `generate_eval_examples` (`True`), `num_eval_examples` (`50`) |
 | `KTOScriptArguments` | `halo/configs/preference.py` | `completion_field` (`"completion"`), `label_field` (`"label"`) — KTO uses an *unpaired* `{prompt, completion, label}` dataset — and `images_field` (`None`) — VLM only: renamed to TRL's `images` spelling; the vision path refuses `precompute_ref_log_probs` and paired columns |
