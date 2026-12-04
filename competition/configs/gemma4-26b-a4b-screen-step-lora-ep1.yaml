@@ -76,7 +76,7 @@ gradient_checkpointing_kwargs:
   use_reentrant: true
 output_dir: checkpoints/env-grpo-gemma4-screen-step-lora-ep1
 save_steps: 25
-save_total_limit: 2
+save_total_limit: 20             # keep every checkpoint of a 500-step run (about 0.1 GB each): any can be scored or resumed
 eval_strategy: "no"             # scored with eval_env.py on the held-out sites
 logging_steps: 1
 logging_first_step: true
