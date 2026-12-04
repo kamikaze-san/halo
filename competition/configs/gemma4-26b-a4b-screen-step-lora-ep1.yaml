@@ -1,5 +1,5 @@
 # Environmental GRPO with screenshots: Gemma 4 26B-A4B on screen_step, attention LoRA, one trainer GPU beside one
-# vLLM server GPU. A pilot configuration: it has not run on GPUs.
+# vLLM server GPU. A 20-step version ran on rtx-pro-6000 GPUs.
 # Serve with: --moe-backend triton --weight-transfer-config '{"backend":"nccl"}' --return-tokens-as-token-ids
 #   --logprobs-mode processed_logprobs --enable-prefix-caching --mm-processor-kwargs '{"max_soft_tokens": 1120}'
 #   (the budget of image_max_soft_tokens below; evaluate on a server launched the same way), on the patched
@@ -38,7 +38,7 @@ rollout_connection_timeout: 180.0
 request_timeout: 300.0
 episode_timeout: 900
 
-# --- Dataset (competition/data/build_screen_steps.py --max-scroll-per-direction 50) ---
+# --- Dataset: one screen_step row per screen (prompt, screenshot_b64, answer) ---
 dataset:
 - ./data/screen_steps/train.parquet
 prompt_field: prompt
@@ -58,23 +58,24 @@ isr_veto_min: 1.0e-4
 isr_opsm_delta: 0.05
 skip_update_masked_frac: 0.4
 early_stop_on_skipped_updates: true
+early_stop_patience: 5          # about 7 minutes of fully skipped updates; one or two happen in a healthy run
 scale_rewards: batch
 scale_rewards_std_floor: 0.2
 drop_degenerate_groups: true     # most states reward all samples alike
 top_entropy_quantile: 1.0
 mask_truncated_completions: false
 
-# --- Training: a 20-step pilot ---
+# --- Training ---
 per_device_train_batch_size: 1
 gradient_accumulation_steps: 32  # 4 states x 8 samples per optimizer step
-max_steps: 20
-learning_rate: 3.0e-06
+max_steps: 250
+learning_rate: 1.0e-05
 lr_scheduler_type: constant_with_warmup  # a run continued with a larger max_steps keeps its rate; cosine ends at 0
 warmup_steps: 2
 gradient_checkpointing_kwargs:
   use_reentrant: true
 output_dir: checkpoints/env-grpo-gemma4-screen-step-lora-ep1
-save_steps: 10
+save_steps: 25
 save_total_limit: 2
 eval_strategy: "no"             # scored with eval_env.py on the held-out sites
 logging_steps: 1
