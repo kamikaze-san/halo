@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The ``screen_step`` dataset builder: the scroll cap, and the score of answers that ignore the screenshot."""
+"""The ``screen_step`` dataset builder: the click-then-type merge, the scroll cap, and the score of blind answers."""
 
 import importlib.util
 import json
@@ -23,6 +23,32 @@ ROWS = (
     + [row(f"u{i}", "scroll", delta_y=-100) for i in range(3)]
     + [row("c", "click", x=5, y=5), row("k", "keyboard_press", key="Enter")]
 )
+
+
+def history_row(row_id, kind, history, **params):
+    built = row(row_id, kind, **params)
+    return {**built, "prompt": f"Task: t\nSteps so far:\n{history}\nNext step JSON:"}
+
+
+def test_a_click_and_the_typing_after_it_become_one_row():
+    before = "1. goto(https://x.org) - open"
+    after = f"{before}\n2. click() - focus the box\nwith a second line"
+    done = f"{after}\n3. keyboard_type(shoes) - type"
+    merged = builder.merge_click_then_type(
+        [
+            history_row("a:2", "click", before, x=5, y=5),
+            history_row("a:3", "keyboard_type", after, text="shoes"),
+            history_row("a:4", "keyboard_press", done, key="Enter"),
+            history_row("b:7", "keyboard_type", "6. click() - alone", text="hats"),
+        ]
+    )
+    assert [r["id"] for r in merged] == ["a:2", "a:4", "b:7"]
+    typed, press, alone = merged
+    answer = json.loads(typed["answer"])
+    assert typed["action_type"] == "keyboard_type" and answer["params"] == {"text": "shoes"}
+    assert answer["bbox"] == [0, 0, 10, 10] and "click" not in typed["prompt"]
+    assert press["prompt"] == f"Task: t\nSteps so far:\n{before}\n3. keyboard_type(shoes) - type\nNext step JSON:"
+    assert json.loads(alone["answer"])["bbox"] is None and "6. click()" in alone["prompt"]
 
 
 def test_the_cap_holds_per_direction_and_leaves_the_other_rows():

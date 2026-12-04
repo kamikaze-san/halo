@@ -10,7 +10,7 @@
 |---|---|
 | `prompt` | The task and the steps so far, as text |
 | `screenshot_b64` | The screenshot as base64 JPEG text, passed with `--context_fields screenshot_b64` |
-| `answer` | The human action as JSON: `name`, `params`, and for a click `bbox` (`[x, y, width, height]` in pixels), `width` and `height` of the screenshot |
+| `answer` | The human action as JSON: `name`, `params`, and for a click, or typing into a field not yet focused, `bbox` (`[x, y, width, height]` in pixels), `width` and `height` of the screenshot |
 
 A row that cannot be graded (a click without a target box, a scroll without a vertical direction, an `[EXIT]` message, an unknown action) raises at episode start.
 
@@ -24,13 +24,13 @@ The model replies with one JSON object, `{"thought": ..., "action": {...}}`. A c
 | `scroll` | 1 in the same vertical direction |
 | `goto` | 1 on the same host |
 | `keyboard_press` | 1 for the same key |
-| `keyboard_type`, `send_msg_to_user` | `text_match: exact`: 1 for the same normalized words; `f1`: word overlap |
+| `keyboard_type`, `send_msg_to_user` | `text_match: exact`: 1 for the same normalized words; `f1`: word overlap. A `keyboard_type` row with a `bbox` scores 0 unless the reply's `point` hits it like a click |
 
 ## Configuration
 
 | `environment_kwargs` key | Default | Meaning |
 |---|---|---|
-| `click_tolerance_px` | `0` | Pixels outside the target box that still count |
+| `click_tolerance_px` | `0` | Pixels outside the target box that still count, for clicks and typing points |
 | `text_match` | `exact` | `exact` or `f1` |
 | `system_prompt` | built in | Replaces the action-format instructions |
 

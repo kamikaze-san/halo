@@ -100,6 +100,33 @@ def test_scroll_goto_key_and_text():
     )  # sending any message is not enough
 
 
+TYPE_AT = {
+    "name": "keyboard_type",
+    "params": {"text": "red shoes"},
+    "bbox": [20, 20, 40, 20],
+    "width": 200,
+    "height": 100,
+}
+
+
+def test_typing_into_an_unfocused_field_needs_the_point_and_the_text():
+    expected = load_expected(TYPE_AT)
+    good = {"name": "keyboard_type", "point": [300, 150], "text": "red shoes"}
+    assert score_action(good, expected) == 1.0
+    assert score_action({**good, "point": [150, 300]}, expected) == 0.0
+    assert score_action({"name": "keyboard_type", "text": "red shoes"}, expected) == 0.0
+    assert score_action({**good, "text": "shoes"}, expected) == 0.0
+    assert score_action({**good, "text": "shoes"}, expected, text_match="f1") == pytest.approx(2 / 3)
+    near = {**good, "point": [300, 350]}  # pixel x 70, box ends at 60
+    assert score_action(near, expected) == 0.0 and score_action(near, expected, click_tolerance_px=20) == 1.0
+    assert score_action({"name": "click", "point": [300, 150]}, expected) == 0.0
+
+
+def test_typing_into_a_focused_field_ignores_a_point():
+    expected = load_expected({"name": "keyboard_type", "params": {"text": "red shoes"}, "bbox": None})
+    assert score_action({"name": "keyboard_type", "point": [999, 999], "text": "red shoes"}, expected) == 1.0
+
+
 @pytest.mark.parametrize(
     "bad",
     [
@@ -107,6 +134,7 @@ def test_scroll_goto_key_and_text():
         {"name": "scroll", "params": {"delta_y": 0}},
         {"name": "send_msg_to_user", "params": {"msg": "[EXIT]"}},
         {"name": "drag", "params": {}},
+        {"name": "keyboard_type", "params": {"text": "a"}, "bbox": [1, 1, 0, 1], "width": 10, "height": 10},
     ],
 )
 def test_an_ungradable_row_raises_at_reset(bad):

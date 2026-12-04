@@ -7,6 +7,9 @@ A scroll is graded on its direction alone and most recorded scrolls go down, so 
 earns about a third of the reward. ``--max-scroll-per-direction`` caps the training scrolls of each direction; ``test``
 is never resampled. The log gives, per split, what the best answers that ignore the screenshot would score.
 
+A recorded click on a field followed by typing becomes one ``keyboard_type`` row with the click's target box, the
+environment's action definition.
+
     PYTHONPATH=. python competition/data/build_screen_steps.py --states-dir <dir> --out <dir> \
         --max-scroll-per-direction 50
 """
@@ -18,6 +21,7 @@ import hashlib
 import io
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -56,6 +60,52 @@ def build_row(state: dict[str, Any], jpeg: bytes) -> dict[str, Any]:
         "action_type": action_type,
         "host": state["host"],
     }
+
+
+# The start of one history entry, "<step>. <action>(".
+_ENTRY_START = re.compile(r"(?m)^(?=\d+\. \w+\()")
+
+
+def merge_history(prompt: str) -> str:
+    """``prompt`` without the click line in front of the typing line of the next step: the two are one action."""
+    head, rest = prompt.split("Steps so far:\n", 1)
+    history, tail = rest.rsplit("\nNext step JSON:", 1)
+    entries = [entry.rstrip("\n") for entry in _ENTRY_START.split(history) if entry.strip()]
+    heads = [re.match(r"(\d+)\. (\w+)\(", entry) for entry in entries]
+    kept = []
+    for entry, now, after in zip(entries, heads, [*heads[1:], None], strict=True):
+        if now and after and now[2] == "click" and after[2] == "keyboard_type" and int(after[1]) == int(now[1]) + 1:
+            continue
+        kept.append(entry)
+    return "{}Steps so far:\n{}\nNext step JSON:{}".format(head, "\n".join(kept), tail)
+
+
+def merge_click_then_type(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A click row and the typing row of the next step become one ``keyboard_type`` row: the click's screenshot, history
+    and target box with the typed text. Row ids are ``<trajectory>:<step>``; a row whose partner is absent stays."""
+    by_id = {row["id"]: row for row in rows}
+    pairs = {}
+    for row in rows:
+        trajectory, _, step = row["id"].rpartition(":")
+        if row["action_type"] != "click" or not step.isdigit():
+            continue
+        typed = by_id.get(f"{trajectory}:{int(step) + 1}")
+        if typed is not None and typed["action_type"] == "keyboard_type":
+            pairs[row["id"]] = typed
+    absorbed = {typed["id"] for typed in pairs.values()}
+    merged = []
+    for row in rows:
+        if row["id"] in absorbed:
+            continue
+        row = {**row, "prompt": merge_history(row["prompt"])}
+        if row["id"] in pairs:
+            click = json.loads(row["answer"])
+            answer = {**json.loads(pairs[row["id"]]["answer"])}
+            answer.update({key: click[key] for key in ("bbox", "width", "height")})
+            load_expected(answer)
+            row.update(answer=json.dumps(answer), action_type="keyboard_type")
+        merged.append(row)
+    return merged
 
 
 def cap_scrolls(rows: list[dict[str, Any]], per_direction: int) -> list[dict[str, Any]]:
@@ -113,6 +163,10 @@ def main() -> None:
                 dropped[f"ungradable {state['human']}"] += 1
                 continue
             rows["test" if state["heldout"] else "train"].append(row)
+
+    for split, split_rows in rows.items():
+        rows[split] = merge_click_then_type(split_rows)
+        dropped[f"{split} click and typing merged into one row"] = len(split_rows) - len(rows[split])
 
     if args.max_scroll_per_direction is not None:
         before = len(rows["train"])

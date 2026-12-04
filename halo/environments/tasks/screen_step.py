@@ -28,8 +28,8 @@ SYSTEM_PROMPT = (
     'JSON object only: {"thought": "<short reasoning>", "action": {...}} where action is one of: '
     '{"name":"click","point":[y,x]} (point on a 0-1000 grid, y first, x second), '
     '{"name":"scroll","direction":"down"|"up"}, '
-    '{"name":"keyboard_type","text":"..."} (types into the field that has the text cursor; if no field has it yet, '
-    "click the field first), "
+    '{"name":"keyboard_type","point":[y,x],"text":"..."} (clicks the field at that point, then types the text into it; '
+    "use this directly instead of a separate click when you want to type), "
     '{"name":"keyboard_press","key":"Enter"}, {"name":"goto","url":"https://..."}, '
     '{"name":"send_msg_to_user","text":"[ANSWER] ..."} (only when the task is finished). Keep the thought under 30 words. '
     '"action" is always a JSON object with a "name" key, never a string, and the action\'s other fields go inside that '
@@ -78,6 +78,26 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _require_box(expected: dict[str, Any], name: str) -> None:
+    box = expected.get("bbox")
+    if not (isinstance(box, list) and len(box) == 4 and all(map(_is_number, box)) and box[2] > 0 and box[3] > 0):
+        raise ValueError(f"a {name} row needs bbox [x, y, width, height] in pixels, got {box!r}")
+    if not (expected.get("width", 0) > 0 and expected.get("height", 0) > 0):
+        raise ValueError(f"a {name} row needs the screenshot's width and height in pixels")
+
+
+def _hits_box(point: Any, expected: dict[str, Any], tolerance_px: float) -> bool:
+    """Whether a ``[y, x]`` grid point lies inside the target box or within ``tolerance_px`` of it."""
+    if not (isinstance(point, list) and len(point) == 2 and all(map(_is_number, point))):
+        return False
+    x = point[1] / POINT_GRID * expected["width"]
+    y = point[0] / POINT_GRID * expected["height"]
+    left, top, width, height = expected["bbox"]
+    dx = max(left - x, 0.0, x - (left + width))
+    dy = max(top - y, 0.0, y - (top + height))
+    return math.hypot(dx, dy) <= tolerance_px
+
+
 def load_expected(answer: str | dict[str, Any]) -> dict[str, Any]:
     """The row's human action: ``{"name", "params", "bbox", "width", "height"}``. A row that cannot be graded raises
     at episode start: a silent 0 for every sample of its group would read as a hard state."""
@@ -85,11 +105,7 @@ def load_expected(answer: str | dict[str, Any]) -> dict[str, Any]:
     name = _ACTION_ALIASES.get(expected["name"], expected["name"])
     params = expected["params"]
     if name == "click":
-        box = expected.get("bbox")
-        if not (isinstance(box, list) and len(box) == 4 and all(map(_is_number, box)) and box[2] > 0 and box[3] > 0):
-            raise ValueError(f"a click row needs bbox [x, y, width, height] in pixels, got {box!r}")
-        if not (expected.get("width", 0) > 0 and expected.get("height", 0) > 0):
-            raise ValueError("a click row needs the screenshot's width and height in pixels")
+        _require_box(expected, name)
     elif name == "scroll":
         if not params.get("delta_y"):
             raise ValueError("a scroll row needs a non-zero delta_y: only vertical scrolling is gradable")
@@ -100,6 +116,8 @@ def load_expected(answer: str | dict[str, Any]) -> dict[str, Any]:
         wanted = params.get(_TEXT_FIELDS[name][1])
         if not _words(wanted) or str(wanted).strip() == "[EXIT]":
             raise ValueError(f"a {name} row needs the human's {_TEXT_FIELDS[name][1]!r}, got {wanted!r}")
+        if name == "keyboard_type" and expected.get("bbox") is not None:
+            _require_box(expected, name)
     else:
         raise ValueError(f"unknown human action {expected['name']!r}")
     return {**expected, "name": name}
@@ -113,15 +131,11 @@ def score_action(
         return 0.0
     name, params = expected["name"], expected["params"]
     if name == "click":
-        point = action.get("point")
-        if not (isinstance(point, list) and len(point) == 2 and all(map(_is_number, point))):
-            return 0.0
-        x = point[1] / POINT_GRID * expected["width"]
-        y = point[0] / POINT_GRID * expected["height"]
-        left, top, width, height = expected["bbox"]
-        dx = max(left - x, 0.0, x - (left + width))
-        dy = max(top - y, 0.0, y - (top + height))
-        return float(math.hypot(dx, dy) <= click_tolerance_px)
+        return float(_hits_box(action.get("point"), expected, click_tolerance_px))
+    # Typing into a field the row still has to focus also has to point at it.
+    unfocused = name == "keyboard_type" and expected.get("bbox") is not None
+    if unfocused and not _hits_box(action.get("point"), expected, click_tolerance_px):
+        return 0.0
     if name == "scroll":
         wanted = "down" if params["delta_y"] > 0 else "up"
         return float(action.get("direction") == wanted)
@@ -138,7 +152,7 @@ class ScreenStepEnvironment(EnvironmentBase):
     """One turn per episode. The row's ``prompt`` is the task and history text, ``screenshot_b64`` (a context field) the
     screenshot and ``answer`` the human action as JSON (see :func:`load_expected`).
 
-    ``click_tolerance_px``: how far outside the human's target box a click still counts. ``text_match``: ``"exact"``
+    ``click_tolerance_px``: how far outside the human's target box a click or a typing point still counts. ``text_match``: ``"exact"``
     (normalized words equal) or ``"f1"`` (word overlap) for typed text and final messages.
     """
 
