@@ -1,5 +1,6 @@
 """One-action screen environment: the row gives a task, the steps so far and one screenshot; the model answers with one
-action; the reward is its match with the recorded human action. No browser, so it runs wherever the dataset does."""
+action; the reward is its match with the recorded human action, or whether it brings the page graph the row was cut
+from closer to the target. No browser, so it runs wherever the dataset does."""
 
 import base64
 import json
@@ -22,6 +23,7 @@ ACTION_TYPE_MATCH_KEY = "action_type_match"
 TEXT_MATCHES = ("exact", "f1")
 # Points are [y, x] on this grid, Gemma 4's native pointing convention.
 POINT_GRID = 1000
+SCROLL_DIRECTIONS = ("down", "up")
 
 SYSTEM_PROMPT = (
     "You are a web browsing agent. You see one screenshot of the current page and the steps so far. Reply with ONE "
@@ -86,26 +88,89 @@ def _require_box(expected: dict[str, Any], name: str) -> None:
         raise ValueError(f"a {name} row needs the screenshot's width and height in pixels")
 
 
+def _require_progress(expected: dict[str, Any]) -> None:
+    params = expected["params"]
+    distance, boxes, scroll = params.get("distance"), params.get("boxes"), params.get("scroll")
+    if not (
+        _is_number(distance)
+        and isinstance(scroll, dict)
+        and all(_is_number(scroll.get(way)) for way in SCROLL_DIRECTIONS)
+        and isinstance(boxes, list)
+        and all(
+            isinstance(box, dict)
+            and _is_number(box.get("distance"))
+            and isinstance(box.get("bbox"), list)
+            and len(box["bbox"]) == 4
+            and all(map(_is_number, box["bbox"]))
+            for box in boxes
+        )
+    ):
+        raise ValueError(
+            "a progress row needs params distance, scroll {down, up} and boxes [{bbox: [x, y, width, height], distance}]"
+        )
+    if not (expected.get("width", 0) > 0 and expected.get("height", 0) > 0):
+        raise ValueError("a progress row needs the screenshot's width and height in pixels")
+    if not gaining_actions(expected):
+        raise ValueError(f"no action of this progress row gets closer than distance {distance}")
+
+
+def _pixel(point: Any, expected: dict[str, Any]) -> tuple[float, float] | None:
+    """The ``(x, y)`` pixel of a ``[y, x]`` grid point, or ``None`` for anything else."""
+    if not (isinstance(point, list) and len(point) == 2 and all(map(_is_number, point))):
+        return None
+    return point[1] / POINT_GRID * expected["width"], point[0] / POINT_GRID * expected["height"]
+
+
+def _distance_to_box(pixel: tuple[float, float], bbox: list[float]) -> float:
+    x, y = pixel
+    left, top, width, height = bbox
+    return math.hypot(max(left - x, 0.0, x - (left + width)), max(top - y, 0.0, y - (top + height)))
+
+
 def _hits_box(point: Any, expected: dict[str, Any], tolerance_px: float) -> bool:
     """Whether a ``[y, x]`` grid point lies inside the target box or within ``tolerance_px`` of it."""
-    if not (isinstance(point, list) and len(point) == 2 and all(map(_is_number, point))):
-        return False
-    x = point[1] / POINT_GRID * expected["width"]
-    y = point[0] / POINT_GRID * expected["height"]
-    left, top, width, height = expected["bbox"]
-    dx = max(left - x, 0.0, x - (left + width))
-    dy = max(top - y, 0.0, y - (top + height))
-    return math.hypot(dx, dy) <= tolerance_px
+    pixel = _pixel(point, expected)
+    return pixel is not None and _distance_to_box(pixel, expected["bbox"]) <= tolerance_px
+
+
+def _distance_after(action: dict[str, Any], expected: dict[str, Any]) -> float:
+    """The graph distance to the target after ``action``; an action the graph cannot carry leaves it unchanged. Of the
+    boxes under a click, the smallest is the one on top."""
+    params = expected["params"]
+    if action.get("name") == "scroll" and action.get("direction") in SCROLL_DIRECTIONS:
+        return params["scroll"][action["direction"]]
+    pixel = _pixel(action.get("point"), expected) if action.get("name") == "click" else None
+    if pixel is not None:
+        under = [box for box in params["boxes"] if _distance_to_box(pixel, box["bbox"]) == 0]
+        if under:
+            return min(under, key=lambda box: box["bbox"][2] * box["bbox"][3])["distance"]
+    return params["distance"]
+
+
+def gaining_actions(expected: dict[str, Any]) -> set[str]:
+    """The action names that can earn a reward on this row."""
+    if expected["name"] != "progress":
+        return {expected["name"]}
+    params = expected["params"]
+    names = set()
+    if any(box["distance"] < params["distance"] for box in params["boxes"]):
+        names.add("click")
+    if any(params["scroll"][way] < params["distance"] for way in SCROLL_DIRECTIONS):
+        names.add("scroll")
+    return names
 
 
 def load_expected(answer: str | dict[str, Any]) -> dict[str, Any]:
-    """The row's human action: ``{"name", "params", "bbox", "width", "height"}``. A row that cannot be graded raises
-    at episode start: a silent 0 for every sample of its group would read as a hard state."""
+    """The row's answer: a human action ``{"name", "params", "bbox", "width", "height"}``, or ``name: "progress"`` with
+    the page-graph distances in ``params``. A row that cannot be graded raises at episode start: a silent 0 for every
+    sample of its group would read as a hard state."""
     expected = json.loads(answer) if isinstance(answer, str) else answer
     name = _ACTION_ALIASES.get(expected["name"], expected["name"])
     params = expected["params"]
     if name == "click":
         _require_box(expected, name)
+    elif name == "progress":
+        _require_progress(expected)
     elif name == "scroll":
         if not params.get("delta_y"):
             raise ValueError("a scroll row needs a non-zero delta_y: only vertical scrolling is gradable")
@@ -126,10 +191,15 @@ def load_expected(answer: str | dict[str, Any]) -> dict[str, Any]:
 def score_action(
     action: dict[str, Any] | None, expected: dict[str, Any], click_tolerance_px: float = 0.0, text_match: str = "exact"
 ) -> float:
-    """Reward in [0, 1] of one parsed action against :func:`load_expected`'s record; a different action type is 0."""
-    if action is None or action.get("name") != expected["name"]:
+    """Reward in [0, 1] of one parsed action against :func:`load_expected`'s record: on a progress row 1 for an action
+    that lowers the graph distance, else 0 for a different action type than the human's."""
+    if action is None:
         return 0.0
     name, params = expected["name"], expected["params"]
+    if name == "progress":
+        return float(_distance_after(action, expected) < params["distance"])
+    if action.get("name") != name:
+        return 0.0
     if name == "click":
         return float(_hits_box(action.get("point"), expected, click_tolerance_px))
     # Typing into a field the row still has to focus also has to point at it.
@@ -150,9 +220,10 @@ def score_action(
 
 class ScreenStepEnvironment(EnvironmentBase):
     """One turn per episode. The row's ``prompt`` is the task and history text, ``screenshot_b64`` (a context field) the
-    screenshot and ``answer`` the human action as JSON (see :func:`load_expected`).
+    screenshot and ``answer`` the human action or the page-graph distances as JSON (see :func:`load_expected`).
 
-    ``click_tolerance_px``: how far outside the human's target box a click or a typing point still counts. ``text_match``: ``"exact"``
+    ``click_tolerance_px``: how far outside the human's target box a click or a typing point still counts (a progress
+    row's link boxes are exact). ``text_match``: ``"exact"``
     (normalized words equal) or ``"f1"`` (word overlap) for typed text and final messages.
     """
 
@@ -209,5 +280,5 @@ class ScreenStepEnvironment(EnvironmentBase):
             return EpisodeGrade(0.0)
         expected = load_expected(answer)
         action = parse_action(trajectory.last_assistant_message().content)
-        trajectory.info[ACTION_TYPE_MATCH_KEY] = action is not None and action.get("name") == expected["name"]
+        trajectory.info[ACTION_TYPE_MATCH_KEY] = action is not None and action.get("name") in gaining_actions(expected)
         return EpisodeGrade(score_action(action, expected, self.click_tolerance_px, self.text_match))

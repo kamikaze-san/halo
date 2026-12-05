@@ -167,3 +167,41 @@ def test_trailing_comma_is_forgiven():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# Distance 2 here; the small box on top of the wide one leads closer, the wide one leads away.
+PROGRESS = {
+    "name": "progress",
+    "params": {
+        "distance": 2,
+        "scroll": {"down": 1, "up": 2},
+        "boxes": [{"bbox": [0, 0, 100, 50], "distance": 3}, {"bbox": [20, 20, 40, 20], "distance": 1}],
+    },
+    "width": 200,
+    "height": 100,
+}
+
+
+@pytest.mark.parametrize(
+    "action,reward",
+    [
+        ({"name": "click", "point": [300, 150]}, 1.0),  # pixel (30, 30): both boxes, the smaller one decides
+        ({"name": "click", "point": [100, 50]}, 0.0),  # the wide box alone leads away
+        ({"name": "click", "point": [150, 300]}, 0.0),  # x and y swapped: pixel (60, 15), the wide box
+        ({"name": "click", "point": [900, 900]}, 0.0),  # no link there
+        ({"name": "click"}, 0.0),
+        ({"name": "scroll", "direction": "down"}, 1.0),
+        ({"name": "scroll", "direction": "up"}, 0.0),
+        ({"name": "scroll", "direction": "left"}, 0.0),
+        ({"name": "keyboard_type", "point": [300, 150], "text": "x"}, 0.0),
+    ],
+)
+def test_a_progress_row_scores_any_action_that_gets_closer(action, reward):
+    _, step = play(PROGRESS, reply(**action), env=ScreenStepEnvironment(click_tolerance_px=500))
+    assert step.trajectory.total_reward == reward
+
+
+def test_a_progress_row_no_action_can_earn_is_refused():
+    params = {**PROGRESS["params"], "scroll": {"down": 2, "up": 3}, "boxes": [{"bbox": [0, 0, 10, 10], "distance": 2}]}
+    with pytest.raises(ValueError, match="gets closer"):
+        load_expected({**PROGRESS, "params": params})

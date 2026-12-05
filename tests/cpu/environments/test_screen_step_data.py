@@ -70,3 +70,39 @@ def test_blind_answers_are_scored_with_the_environments_grader():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def graph_row(sid, box_distance, down, up):
+    return {
+        "image": "unused",
+        "task": "t",
+        "history": [f"{n}. scroll(down) - s" for n in range(1, 10)],
+        "url": "https://docs.example.org/a.html",
+        "sid": sid,
+        "distance": 2,
+        "width": 200,
+        "height": 100,
+        "boxes": [{"x": 20, "y": 20, "w": 40, "h": 20, "next_dist": box_distance}],
+        "scroll": {"down": down, "up": up},
+    }
+
+
+def test_a_graph_row_becomes_a_gradable_row_with_the_history_window():
+    built = builder.build_graph_row(graph_row("0:0", 1, 2, 2), b"jpeg")
+    answer = json.loads(built["answer"])
+    assert built["action_type"] == "progress" and built["host"] == "docs.example.org"
+    assert answer["params"]["boxes"] == [{"bbox": [20, 20, 40, 20], "distance": 1}]
+    history = built["prompt"].split("Steps so far:\n")[1].split("\nNext step JSON:")[0].split("\n")
+    assert [line.split(".")[0] for line in history] == ["4", "5", "6", "7", "8", "9"]
+    assert builder.build_graph_row(graph_row("0:1", 1, 2, 2), b"jpeg")["id"] != built["id"]
+
+
+def test_the_cap_counts_graph_rows_that_only_one_scroll_earns():
+    only_down = [builder.build_graph_row(graph_row(f"{i}:0", 2, 1, 2), b"j") for i in range(6)]
+    others = [
+        builder.build_graph_row(graph_row("c:0", 1, 1, 2), b"j"),  # a click earns it too
+        builder.build_graph_row(graph_row("e:0", 2, 1, 1), b"j"),  # either direction
+    ]
+    kept = builder.cap_scrolls(only_down + others, 2)
+    assert sum(r in only_down for r in kept) == 2 and all(r in kept for r in others)
+    assert builder.blind_scores(only_down)["scroll down"] == 1.0
