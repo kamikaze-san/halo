@@ -205,3 +205,23 @@ def test_a_progress_row_no_action_can_earn_is_refused():
     params = {**PROGRESS["params"], "scroll": {"down": 2, "up": 3}, "boxes": [{"bbox": [0, 0, 10, 10], "distance": 2}]}
     with pytest.raises(ValueError, match="gets closer"):
         load_expected({**PROGRESS, "params": params})
+
+
+@pytest.mark.parametrize("tail", ["}", "}}", " trailing words", '\n{"thought": "again", "action": {"name": "scroll"}}'])
+def test_text_after_a_finished_reply_does_not_void_it(tail):
+    reply = '{"thought": "done", "action": {"name": "send_msg_to_user", "text": "a } in the text"}}'
+    assert parse_action(reply + tail) == {"name": "send_msg_to_user", "text": "a } in the text"}
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        '{"thought": "t", "action": "scroll(down)"}}',
+        '{"thought": "t", "action": "scroll", "direction": "down"}',
+        '{"thought": "t", "action": "send_msg_to_user": "x"}',
+        '{"thought": "cut off", "action": {"name": "click", "point": [1,',
+        "no braces at all",
+    ],
+)
+def test_a_reply_without_a_whole_action_object_stays_unread(reply):
+    assert parse_action(reply) is None

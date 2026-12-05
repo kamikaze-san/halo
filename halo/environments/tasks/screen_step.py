@@ -47,17 +47,27 @@ _TEXT_FIELDS = {
 
 
 def parse_action(text: str) -> dict[str, Any] | None:
-    """The ``action`` object of the first-to-last brace span, or ``None``. A trailing comma is forgiven."""
+    """The reply's ``action`` object, or ``None``. The first-to-last brace span is read first, with a trailing comma
+    forgiven; failing that, the first complete JSON object in it, so that text after a finished reply (one stray
+    brace) does not void it. An ``action`` that is not an object stays ``None``."""
     match = re.search(r"\{.*\}", text, re.S)
     if match is None:
         return None
-    for candidate in (match.group(0), re.sub(r",\s*([}\]])", r"\1", match.group(0))):
-        try:
-            action = json.loads(candidate).get("action")
-        except (json.JSONDecodeError, AttributeError):
-            continue
-        return action if isinstance(action, dict) else None
+    span = match.group(0)
+    candidates = (span, re.sub(r",\s*([}\]])", r"\1", span))
+    for read in (json.loads, _first_object):
+        for candidate in candidates:
+            try:
+                action = read(candidate).get("action")
+            except (json.JSONDecodeError, AttributeError):
+                continue
+            return action if isinstance(action, dict) else None
     return None
+
+
+def _first_object(text: str) -> Any:
+    """The JSON value ``text`` starts with, whatever follows it."""
+    return json.JSONDecoder().raw_decode(text)[0]
 
 
 def _words(text: Any) -> str:
