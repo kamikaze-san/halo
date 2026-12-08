@@ -402,6 +402,23 @@ class RolloutWeightPrecisionArguments:
             "QLoRA. See agent-docs/infrastructure/rollout-servers.md#fp8-rollouts."
         },
     )
+    rollout_weight_dither: bool = field(
+        default=False,
+        metadata={
+            "help": "Apply fixed-dither stochastic rounding when folding LoRA deltas into bfloat16 rollout weights "
+            "during weight sync (uses a per-element threshold drawn deterministically from SHA-256 of the canonical "
+            "parameter name so identical weights push identically everywhere while keeping small deltas unbiased). "
+            "Off preserves round-to-nearest bf16 weight folding."
+        },
+    )
+    rollout_push_changed_only: bool = field(
+        default=False,
+        metadata={
+            "help": "Send only PEFT LoRA fold targets during dense rollout weight sync (skips frozen base weights "
+            "and EP expert/buffer gathers; requires PEFT LoRA on dense weights without adapter_sync, fp8_block, EP "
+            "expert LoRA, or trainable non-LoRA parameters). Off pushes all weights."
+        },
+    )
 
 
 @dataclass

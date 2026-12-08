@@ -216,6 +216,23 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
             reject_negative_reward_terms_under_maxrl(cfg, price_on=self._reasoning_price_on)
         self._rollout_backend = cfg.rollout_backend
         self._rollout_weight_precision = cfg.rollout_weight_precision
+        if cfg.rollout_weight_dither and cfg.rollout_adapter_sync:
+            raise ValueError(
+                "rollout_weight_dither cannot be combined with rollout_adapter_sync: "
+                "adapter_sync serves unmerged LoRA adapters rather than folded bf16 weights."
+            )
+        if cfg.rollout_push_changed_only and cfg.rollout_adapter_sync:
+            raise ValueError(
+                "rollout_push_changed_only cannot be combined with rollout_adapter_sync: "
+                "adapter_sync serves unmerged LoRA adapters rather than folded weights."
+            )
+        if cfg.rollout_push_changed_only and cfg.rollout_weight_precision != "bf16":
+            raise ValueError(
+                f"rollout_push_changed_only requires rollout_weight_precision='bf16', "
+                f"got {cfg.rollout_weight_precision!r}."
+            )
+        self._rollout_weight_dither = cfg.rollout_weight_dither
+        self._rollout_push_changed_only = cfg.rollout_push_changed_only
         self._rollout_adapter_sync = cfg.rollout_adapter_sync
         self._rollout_stop_token_ids = resolve_rollout_stop_token_ids(self._tokenizer, cfg.rollout_stop_tokens)
         reject_open_ended_tool_turns(

@@ -434,7 +434,10 @@ def main():
         async_config.rollout_backend,
         async_config.rollout_weight_precision,
         adapter_sync=async_config.rollout_adapter_sync,
+        push_changed_only=async_config.rollout_push_changed_only,
     )
+    if async_config.rollout_push_changed_only and not model_config.use_peft:
+        raise ValueError("rollout_push_changed_only requires use_peft=True (no PEFT LoRA folds without PEFT).")
 
     # The trainer gets dataset_presharded so it does not re-shard a per-rank load.
     ds, dataset_presharded = load_script_datasets(

@@ -95,6 +95,10 @@ class OnPolicyGRPOInitMixin:
     GENERATION_SHAPED_ROWS = True
     # What the weight push stores on the rollout servers; the trainer's own weights stay bf16.
     _rollout_weight_precision: RolloutWeightPrecision = "bf16"
+    # Fixed-dither stochastic rounding on LoRA weight push folds; off keeps exact RTN.
+    _rollout_weight_dither: bool = False
+    # Send only PEFT LoRA fold targets during weight sync; off sends every dense and expert weight.
+    _rollout_push_changed_only: bool = False
     # Set by a trainer that serves its policy as an adapter beside the launch base, which pushes no base.
     _rollout_adapter_sync = False
 
@@ -181,6 +185,7 @@ class OnPolicyGRPOInitMixin:
             self._rollout_backend,
             self._rollout_weight_precision,
             adapter_sync=self._rollout_adapter_sync,
+            push_changed_only=self._rollout_push_changed_only,
         )
         self._install_weight_sync()
         self._disable_dropout_for_onpolicy()

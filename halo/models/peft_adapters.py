@@ -4,6 +4,7 @@ pair, and the LoRA merge reproduced out of place. Rank-local; a sharded fold liv
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 
+import hashlib
 import torch
 from peft.tuners.lora.layer import Conv1d, Conv2d, Conv3d, Embedding, Linear, LoraLayer, ParamWrapper
 from peft.tuners.lora.variants import (
@@ -200,6 +201,64 @@ def _base_weight_replaced(layer: LoraLayer, weight: torch.Tensor) -> Iterator[No
         base.weight = original
 
 
+def _dither_seed_for_param(param_name: str) -> int:
+    """Stable 63-bit CPU RNG seed derived from SHA-256 of ``param_name``."""
+    digest = hashlib.sha256(param_name.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "little", signed=False) & 0x7FFFFFFFFFFFFFFF
+
+
+def _dither_u(shape: torch.Size | tuple[int, ...], param_name: str) -> torch.Tensor:
+    """Per-element integer thresholds in ``[0, 65536)`` on CPU from SHA-256(``param_name``)."""
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(_dither_seed_for_param(param_name))
+    return torch.randint(0, 65536, shape, generator=gen, dtype=torch.int32, device="cpu")
+
+
+@torch.no_grad()
+def fixed_dither_bf16(base: torch.Tensor, delta: torch.Tensor, param_name: str) -> torch.Tensor:
+    """Round ``base.float() + delta`` to ``bfloat16`` via fixed-dither stochastic rounding on fp32 bits.
+
+    Elements with ``delta == 0`` return ``base`` identically; non-finite values keep ``x.to(torch.bfloat16)``.
+    """
+    if base.dtype != torch.bfloat16:
+        raise ValueError(f"fixed_dither_bf16 requires bfloat16 base tensor, got {base.dtype}")
+    if delta.shape != base.shape:
+        raise ValueError(f"delta shape {tuple(delta.shape)} != base shape {tuple(base.shape)}")
+    delta_f32 = delta.detach().float()
+    nonzero = delta_f32 != 0
+    if not torch.any(nonzero):
+        return base.detach().clone()
+
+    x = base.detach().float() + delta_f32
+    bits = x.view(torch.int32)
+    low = bits & 0xFFFF
+    trunc = bits & ~0xFFFF
+
+    u = _dither_u(base.shape, param_name)
+    if bits.device.type != "cpu":
+        u = u.to(device=bits.device)
+
+    rounded_bits = torch.where(u < low, trunc + 0x10000, trunc)
+    rounded_bf16 = (rounded_bits >> 16).to(torch.int16).view(torch.bfloat16)
+
+    finite = torch.isfinite(x)
+    if not torch.all(finite):
+        rounded_bf16 = torch.where(finite, rounded_bf16, x.to(torch.bfloat16))
+    return torch.where(nonzero, rounded_bf16, base.detach())
+
+
+def _lora_delta_fp32(layer: LoraLayer, adapter: str) -> torch.Tensor:
+    """Exact fp32 LoRA delta for ``Linear`` (matching ``scaling * B_fp32 @ A_fp32``), fallback elsewhere."""
+    if isinstance(layer, Linear):
+        a = layer.lora_A[adapter].weight.detach().float()
+        b = layer.lora_B[adapter].weight.detach().float()
+        delta = b @ a
+        if layer.fan_in_fan_out:
+            delta = delta.T
+        return delta * float(layer.scaling[adapter])
+    return layer.get_delta_weight(adapter).detach().float()
+
+
 @torch.no_grad()
 def lora_folded(
     param: torch.nn.Parameter,
@@ -207,31 +266,61 @@ def lora_folded(
     *,
     base: torch.Tensor | None = None,
     adapter_scope: Callable[[LoraLayer, str], AbstractContextManager[None]] | None = None,
+    dither: bool = False,
+    param_name: str | None = None,
 ) -> torch.Tensor:
     """A new tensor holding what PEFT's merge would write into ``param``, starting from ``base`` when given. Every
     adapter's delta is computed inside ``adapter_scope(layer, adapter)``."""
-    folded = (param if base is None else base).detach().clone()
+    base_tensor = (param if base is None else base).detach()
+    if not dither:
+        folded = base_tensor.clone()
+        for layer in layers:
+            folds_weight = param is _lora_weight(layer)
+            for adapter in _adapters_to_fold(layer):
+                with adapter_scope(layer, adapter) if adapter_scope else nullcontext():
+                    if not folds_weight:
+                        if layer.lora_bias.get(adapter):
+                            folded += layer.lora_B[adapter].bias * layer.scaling[adapter]
+                    elif adapter in layer.lora_variant:
+                        # A variant merges from the layer's own base weight, so the running fold stands in for it. Its
+                        # merge caches what an unmerge needs, re-caching the adapters merged before it as it merges them
+                        # again, and there is no unmerge here.
+                        cached = dict(layer._caches)
+                        with _base_weight_replaced(layer, folded):
+                            folded = layer.lora_variant[adapter].merge_safe(layer, adapter, folded)
+                        layer._caches.clear()
+                        layer._caches.update(cached)
+                    else:
+                        delta = layer.get_delta_weight(adapter)
+                        # Embedding casts the delta first, as its merge does; the other layers add it in its own dtype.
+                        folded += delta.to(folded.dtype) if isinstance(layer, Embedding) else delta
+        return folded
+
+    if not param_name:
+        raise ValueError("lora_folded(..., dither=True) requires param_name for deterministic dither seeding")
+    delta_total: torch.Tensor | None = None
     for layer in layers:
         folds_weight = param is _lora_weight(layer)
         for adapter in _adapters_to_fold(layer):
             with adapter_scope(layer, adapter) if adapter_scope else nullcontext():
                 if not folds_weight:
                     if layer.lora_bias.get(adapter):
-                        folded += layer.lora_B[adapter].bias * layer.scaling[adapter]
+                        step = layer.lora_B[adapter].bias.detach().float() * float(layer.scaling[adapter])
+                    else:
+                        continue
                 elif adapter in layer.lora_variant:
-                    # A variant merges from the layer's own base weight, so the running fold stands in for it. Its
-                    # merge caches what an unmerge needs, re-caching the adapters merged before it as it merges them
-                    # again, and there is no unmerge here.
-                    cached = dict(layer._caches)
-                    with _base_weight_replaced(layer, folded):
-                        folded = layer.lora_variant[adapter].merge_safe(layer, adapter, folded)
-                    layer._caches.clear()
-                    layer._caches.update(cached)
+                    raise ValueError(
+                        f"lora_folded(..., dither=True) does not support LoRA variant "
+                        f"{type(layer.lora_variant[adapter]).__name__}"
+                    )
                 else:
-                    delta = layer.get_delta_weight(adapter)
-                    # Embedding casts the delta first, as its merge does; the other layers add it in its own dtype.
-                    folded += delta.to(folded.dtype) if isinstance(layer, Embedding) else delta
-    return folded
+                    step = _lora_delta_fp32(layer, adapter)
+                delta_total = step if delta_total is None else (delta_total + step)
+    if delta_total is None:
+        return base_tensor.clone()
+    if base_tensor.dtype == torch.bfloat16:
+        return fixed_dither_bf16(base_tensor, delta_total, param_name)
+    return (base_tensor.float() + delta_total).to(base_tensor.dtype)
 
 
 def is_conv_lora_layer(layer: LoraLayer) -> bool:

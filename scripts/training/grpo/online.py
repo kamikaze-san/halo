@@ -137,7 +137,14 @@ def main():
         revision=model_config.model_revision,
         trust_remote_code=model_config.trust_remote_code,
     )
-    reject_unsyncable_config(checkpoint_config, VLLM_BACKEND, args.rollout_weight_precision)
+    reject_unsyncable_config(
+        checkpoint_config,
+        VLLM_BACKEND,
+        args.rollout_weight_precision,
+        push_changed_only=args.rollout_push_changed_only,
+    )
+    if args.rollout_push_changed_only and not model_config.use_peft:
+        raise ValueError("rollout_push_changed_only requires use_peft=True (no PEFT LoRA folds without PEFT).")
 
     # The trainer gets dataset_presharded so it does not re-shard. The prompt column is the loader's render column: it
     # must exist, and empty-prompt rows drop.
@@ -296,6 +303,8 @@ def main():
         log_phase_times=args.log_phase_times,
         packed_microbatch_tokens=args.packed_microbatch_tokens,
         rollout_weight_precision=args.rollout_weight_precision,
+        rollout_weight_dither=args.rollout_weight_dither,
+        rollout_push_changed_only=args.rollout_push_changed_only,
         balance_rank_tokens=args.balance_rank_tokens,
         loss_forward_importance_weights=args.loss_forward_importance_weights,
         save_completions=args.save_completions,

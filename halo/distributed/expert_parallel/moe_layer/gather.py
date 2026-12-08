@@ -16,6 +16,7 @@ from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.moe.expert_layout import ExpertLayout, to_hub_expert_tensors
 from halo.models.moe.expert_lora_spec import expert_lora_delta
 from halo.models.moe.family_specs import MoEFamilySpec
+from halo.models.peft_adapters import fixed_dither_bf16
 from halo.runtime.collectives import all_gather_cat, gather_cat_to_rank, group_holds_rank
 from halo.runtime.dtensor import full_cpu_tensor, materialize_dtensor
 from halo.runtime.ranks import get_global_rank
@@ -130,6 +131,8 @@ class EPGatherMixin:
         retain: bool = True,
         dst: int | None = None,
         stream: torch.cuda.Stream | None = None,
+        dither: bool = False,
+        layer_name: str | None = None,
     ) -> ExpertGather:
         """COLLECTIVE (see :meth:`gather_expert_tensors`). Issues this layer's gather and returns before it completes
         when ``stream`` is given, so the caller can forward the previous layer meanwhile; the collective order on
@@ -157,7 +160,18 @@ class EPGatherMixin:
                     lora_a = materialize_dtensor(getattr(self, f"{attr}_lora_A").data)
                     lora_b = materialize_dtensor(getattr(self, f"{attr}_lora_B").data)
                     delta = expert_lora_delta(lora_a, lora_b, self.expert_lora_scaling)
-                    local[attr] = (local[attr].float() + delta).to(local[attr].dtype)
+                    if dither and local[attr].dtype == torch.bfloat16:
+                        if not layer_name:
+                            raise ValueError("start_gather_expert_state_dict(..., dither=True) requires layer_name")
+                        expert_start = getattr(self, "expert_start", 0)
+                        local[attr] = torch.stack(
+                            [
+                                fixed_dither_bf16(local[attr][i], delta[i], f"{layer_name}.{attr}.expert_{expert_start + i}")
+                                for i in range(local[attr].size(0))
+                            ]
+                        )
+                    else:
+                        local[attr] = (local[attr].float() + delta).to(local[attr].dtype)
             gathered = self.gather_expert_tensors(local, retain=retain, dst=dst)
             del local
             ready = None

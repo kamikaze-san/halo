@@ -38,7 +38,7 @@ from halo.models.moe.balancing import (
 )
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
-from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
+from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets, tuner_adapter_param_ids
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import materialize_dtensor
@@ -301,12 +301,124 @@ def _reject_unquantizable_rollout(config, backend: str, precision: RolloutWeight
         )
 
 
+def _hub_source_name(
+    name: str, ep_layers: dict[str, EPMoELayerBase], peft_prefix: str | None
+) -> str | None:
+    for layer_name, layer in ep_layers.items():
+        prefix = f"{layer_name}."
+        if name.startswith(prefix):
+            name = prefix + layer.FAMILY.to_hub_key(name[len(prefix) :])
+            break
+    if peft_prefix is not None:
+        return plain_peft_param_name(name, peft_prefix)
+    return name
+
+
+def _converter_sibling_names(
+    model: torch.nn.Module,
+    ep_layers: dict[str, EPMoELayerBase],
+    folds: LoraFolds,
+    peft_prefix: str | None,
+) -> set[str]:
+    """Sibling dense params sharing a reverse WeightConverter with any folded param so revert_conversions stays whole."""
+    base_model = base_transformers_model(model)
+    conversions = export_conversions(base_model)
+    if not conversions:
+        return set()
+    renamings, converters = reversed_export_transforms(conversions)
+    fold_converter_ids: set[int] = set()
+    dense_claimed: list[tuple[str, int, bool]] = []
+    for name, param in _dense_params(model, ep_layers):
+        canon = _hub_source_name(name, ep_layers, peft_prefix)
+        if canon is None:
+            continue
+        _, claimed_by = rename_source_key(canon, renamings, converters, reverse=True)
+        if claimed_by is not None:
+            in_folds = id(param) in folds
+            if in_folds:
+                fold_converter_ids.add(id(claimed_by))
+            dense_claimed.append((name, id(claimed_by), in_folds))
+    if not fold_converter_ids:
+        return set()
+    cfg = getattr(base_model, "config", None)
+    for layer_name, layer in ep_layers.items():
+        for attr in _engine_loaded_buffer_attrs(layer, cfg):
+            hub = f"{layer_name}.{layer.FAMILY.to_hub_key(attr)}"
+            _, claimed_by = rename_source_key(hub, renamings, converters, reverse=True)
+            if claimed_by is not None and id(claimed_by) in fold_converter_ids:
+                raise ValueError(
+                    f"rollout_push_changed_only cannot omit buffer {hub!r}: "
+                    "a reverse WeightConverter claims it beside a folded weight."
+                )
+    hand_sliced = hand_sliced_suffixes(model)
+    if hand_sliced:
+        for name, _param in model.named_parameters():
+            if name.endswith(hand_sliced):
+                canon = _hub_source_name(name, ep_layers, peft_prefix)
+                if canon is not None:
+                    _, claimed_by = rename_source_key(canon, renamings, converters, reverse=True)
+                    if claimed_by is not None and id(claimed_by) in fold_converter_ids:
+                        raise ValueError(
+                            f"rollout_push_changed_only cannot omit hand-sliced weight {name!r}: "
+                            "a reverse WeightConverter claims it beside a folded weight."
+                        )
+    return {name for name, cid, in_folds in dense_claimed if cid in fold_converter_ids and not in_folds}
+
+
+def _reject_push_changed_only(
+    model: torch.nn.Module,
+    ep_layers: dict[str, EPMoELayerBase],
+    folds: LoraFolds,
+    *,
+    precision: RolloutWeightPrecision,
+    adapter_sync: bool,
+) -> None:
+    if adapter_sync:
+        raise ValueError(
+            "rollout_push_changed_only cannot be combined with rollout_adapter_sync / fold_adapters=False: "
+            "adapter sync serves unmerged LoRA adapters rather than folded weights."
+        )
+    if precision != "bf16":
+        raise ValueError(
+            f"rollout_push_changed_only requires rollout_weight_precision='bf16', got {precision!r}: "
+            "fp8_block push transforms and scales unadapted weights on sync."
+        )
+    if not is_peft_model(model):
+        raise ValueError("rollout_push_changed_only requires a PEFT model (no PEFT wrapper found).")
+    if not folds:
+        raise ValueError("rollout_push_changed_only requires at least one PEFT LoRA fold target.")
+    if any(getattr(layer, "has_expert_lora", False) for layer in ep_layers.values()):
+        raise ValueError(
+            "rollout_push_changed_only cannot be used with EP expert LoRA: "
+            "native expert LoRA merges inside the expert gather rather than dense PEFT folds."
+        )
+    adapter_ids = tuner_adapter_param_ids(model)
+    trainable_non_lora = sorted(
+        name for name, param in model.named_parameters() if param.requires_grad and id(param) not in adapter_ids
+    )
+    if trainable_non_lora:
+        raise ValueError(
+            f"rollout_push_changed_only requires all non-LoRA weights to be frozen; "
+            f"found trainable non-LoRA parameter(s): {trainable_non_lora[:8]}"
+        )
+
+
 def reject_unsyncable_config(
-    config, backend: str, precision: RolloutWeightPrecision = "bf16", *, adapter_sync: bool = False
+    config,
+    backend: str,
+    precision: RolloutWeightPrecision = "bf16",
+    *,
+    adapter_sync: bool = False,
+    push_changed_only: bool = False,
 ) -> None:
     """What ``config`` alone settles, for a script to raise before the load and the server preflights a refused family
     would pay for first. ``None`` for a config no rank could read, which the trainer's gate still sees as a model.
     ``adapter_sync`` pushes no base, so a refused family validated as an adapter on ``backend`` passes."""
+    if push_changed_only:
+        if adapter_sync:
+            raise ValueError("rollout_push_changed_only cannot be combined with rollout_adapter_sync.")
+        if precision != "bf16":
+            raise ValueError(f"rollout_push_changed_only requires rollout_weight_precision='bf16', got {precision!r}.")
     if config is None:
         return
     client_cls = resolve_weight_sync_client(backend)
@@ -389,12 +501,19 @@ def _reject_balancing_state(model: torch.nn.Module) -> None:
 
 
 def reject_unsyncable_model(
-    model: torch.nn.Module, backend: str, precision: RolloutWeightPrecision = "bf16", *, adapter_sync: bool = False
+    model: torch.nn.Module,
+    backend: str,
+    precision: RolloutWeightPrecision = "bf16",
+    *,
+    adapter_sync: bool = False,
+    push_changed_only: bool = False,
 ) -> None:
     """Refuses at construction; structural, so every rank raises alike. ``adapter_sync`` pushes no base, so a refused
     family validated as an adapter on ``backend`` passes; :func:`pushes_base` holds it to its launch base."""
     ep_layers = dict(named_ep_layers(model))
     _reject_model_state(model, ep_layers)
+    if push_changed_only:
+        _reject_push_changed_only(model, ep_layers, lora_fold_targets(model), precision=precision, adapter_sync=adapter_sync)
     _reject_engine_fit(model, backend, ep_layers, adapter_sync=adapter_sync)
     config = getattr(unwrap_framework_wrappers(model), "config", None)
     _reject_unquantizable_rollout(config, backend, precision)
@@ -486,6 +605,7 @@ def _send_ep_expert_weights(
     guard: DeferredRankFailure,
     *,
     forwarding_rank: int = FORWARDING_RANK,
+    dither: bool = False,
 ) -> None:
     """COLLECTIVE. Each layer is delivered to ``forwarding_rank`` alone, and layer k+1's gather is issued before layer k
     is forwarded (``HALO_WEIGHT_SYNC_GATHER_AHEAD`` layers ahead, 0 for strictly in turn), in one order on every rank.
@@ -501,6 +621,7 @@ def _send_ep_expert_weights(
         # Only the forwarding rank needs the assembled layer, and only while it can still send it.
         retain = forwarder is not None and guard.reason is None
         # The native expert LoRA is folded here; the PEFT adapters, never on experts, fold in the dense push.
+        extra = {"dither": True, "layer_name": layers[index][0]} if dither else {}
         gather = partial(
             layers[index][1].start_gather_expert_state_dict,
             device="cuda",
@@ -508,6 +629,7 @@ def _send_ep_expert_weights(
             retain=retain,
             dst=forwarding_rank,
             stream=stream,
+            **extra,
         )
         # Guarded only where it retains: elsewhere a raise is a group-wide failure, not this rank's own.
         issued.append(guard.run(gather) if retain else gather())
@@ -547,15 +669,30 @@ def _send_dense_weights(
     ep_layers: dict[str, EPMoELayerBase],
     forwarder: _HubForwarder | None,
     folds: LoraFolds,
+    *,
+    dither: bool = False,
+    peft_prefix: str | None = None,
+    push_changed_only: bool = False,
+    extra_send_names: set[str] | None = None,
 ) -> None:
     """COLLECTIVE. One ``full_tensor()`` over FSDP2 DP and TP, the hand-sliced TP shards through their own drain;
     refuses a PEFT fold target the push did not send."""
+    total = 0
+    sent = 0
     folded: set[int] = set()
     # Stream gather→send→drop (a dict = full dense copy/rank: OOM at 70B+); param order keeps collectives in step.
     for name, param in _dense_params(model, ep_layers):
+        total += 1
         if id(param) in folds:
             folded.add(id(param))
-        data = materialize_dtensor(lora_folded_data(param, folds))
+        elif push_changed_only and (extra_send_names is None or name not in extra_send_names):
+            continue
+        if dither:
+            canon = _hub_source_name(name, ep_layers, peft_prefix) or name
+            data = materialize_dtensor(lora_folded_data(param, folds, dither=True, param_name=canon))
+        else:
+            data = materialize_dtensor(lora_folded_data(param, folds))
+        sent += 1
         if forwarder is not None:
             # An unfolded param aliases the live weight; the client snapshots it, so no clone.
             forwarder.send(name, data)
@@ -563,11 +700,16 @@ def _send_dense_weights(
         del data
     _reject_unpushed_folds(model, folds, folded)
 
-    for name, full_tensor in iter_hand_sliced_full(model):
-        if forwarder is not None:
-            forwarder.send(name, full_tensor)
+    if not push_changed_only:
+        for name, full_tensor in iter_hand_sliced_full(model):
+            if forwarder is not None:
+                forwarder.send(name, full_tensor)
     if forwarder is not None:
         forwarder.flush()
+    if is_global_main_process():
+        logger.info(
+            f"weight sync: sent {sent}/{total} dense tensors (fold targets {len(folds)}, dither={dither}, push_changed_only={push_changed_only})"
+        )
 
 
 def gather_and_send_weights(
@@ -576,6 +718,8 @@ def gather_and_send_weights(
     *,
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
+    dither: bool = False,
+    push_changed_only: bool = False,
 ) -> None:
     """COLLECTIVE. A send can fail on the forwarding rank alone, so each runs under a deferred failure: a rank raising
     mid-loop would leave every peer blocked in the next gather until the watchdog fires. The caller closes the
@@ -587,17 +731,34 @@ def gather_and_send_weights(
     peft = is_peft_model(model)
     # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.
     ep_layers = dict(named_ep_layers(model))
+    peft_prefix = model.prefix if peft else None
     fp8_plan = Fp8RolloutPlan.for_config(base_transformers_model(model).config) if precision == "fp8_block" else None
     forwarder = (
-        guard.run(partial(_HubForwarder, sender, model, ep_layers, model.prefix if peft else None, guard, fp8_plan))
+        guard.run(partial(_HubForwarder, sender, model, ep_layers, peft_prefix, guard, fp8_plan))
         if sender
         else None
     )
     # Out of place, not PEFT's merge/unmerge, whose bf16 unmerge misses the frozen base by a rounding step.
     folds = lora_fold_targets(model) if fold_adapters else {}
-    _send_ep_expert_weights(ep_layers, forwarder, guard)
-    _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
-    _send_dense_weights(model, ep_layers, forwarder, folds)
+    extra_send_names: set[str] | None = None
+    if push_changed_only:
+        _reject_push_changed_only(
+            model, ep_layers, folds, precision=precision, adapter_sync=not fold_adapters
+        )
+        extra_send_names = _converter_sibling_names(model, ep_layers, folds, peft_prefix)
+    else:
+        _send_ep_expert_weights(ep_layers, forwarder, guard, dither=dither)
+        _send_engine_loaded_buffers(ep_layers, forwarder, getattr(base_transformers_model(model), "config", None))
+    _send_dense_weights(
+        model,
+        ep_layers,
+        forwarder,
+        folds,
+        dither=dither,
+        peft_prefix=peft_prefix,
+        push_changed_only=push_changed_only,
+        extra_send_names=extra_send_names,
+    )
     guard.reject()
 
 
@@ -626,6 +787,8 @@ def sync_weights_to_client(
     *,
     fold_adapters: bool = True,
     precision: RolloutWeightPrecision = "bf16",
+    dither: bool = False,
+    push_changed_only: bool = False,
 ) -> None:
     """COLLECTIVE. Only the forwarding rank (global main, TP rank 0) sends; its missing ``client`` is refused on every
     rank at the close's verdict."""
@@ -637,7 +800,14 @@ def sync_weights_to_client(
     if sender is not None:
         sender.scope_co_load_groups(name for name, _ in model.named_modules())
     try:
-        gather_and_send_weights(model, sender, fold_adapters=fold_adapters, precision=precision)
+        gather_and_send_weights(
+            model,
+            sender,
+            fold_adapters=fold_adapters,
+            precision=precision,
+            dither=dither,
+            push_changed_only=push_changed_only,
+        )
     except BaseException:
         # The push opened an update mid-gather, which only the forwarding rank can close.
         if sender is not None:
@@ -650,7 +820,13 @@ def sync_weights_to_client(
 
 
 def sync_trainer_weights(
-    trainer, client: WeightSyncSender | None, *, fold_adapters: bool = True, precision: RolloutWeightPrecision = "bf16"
+    trainer,
+    client: WeightSyncSender | None,
+    *,
+    fold_adapters: bool = True,
+    precision: RolloutWeightPrecision = "bf16",
+    dither: bool = False,
+    push_changed_only: bool = False,
 ) -> None:
     """COLLECTIVE. ``client`` is the caller's handle on the main process."""
     model = unwrap_framework_wrappers(trainer.model)
@@ -664,7 +840,16 @@ def sync_trainer_weights(
 
     # Every rank waits for the push to land, and a raise must not skip the barrier the peers block in.
     with barrier_on_exit(f"Weight sync at step {trainer.state.global_step}"):
-        sync_weights_to_client(model, client, is_main, is_tp_main, fold_adapters=fold_adapters, precision=precision)
+        sync_weights_to_client(
+            model,
+            client,
+            is_main,
+            is_tp_main,
+            fold_adapters=fold_adapters,
+            precision=precision,
+            dither=dither,
+            push_changed_only=push_changed_only,
+        )
 
     if log_memory:
         log_cuda_memory("weight-sync post")
