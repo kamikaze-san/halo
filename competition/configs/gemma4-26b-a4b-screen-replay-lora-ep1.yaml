@@ -1,0 +1,84 @@
+# Environmental GRPO with multi-turn offline replay: Gemma 4 26B-A4B on screen_replay, attention LoRA.
+# Keeps only the latest screenshot (max_view_images=1) per observation turn and caps episode output at 1600 tokens so
+# cumulative context (<=1 image x 1120 soft tokens + text + generated actions) stays well inside vLLM's 8192-token limit.
+#
+# Launch: CUDA_VISIBLE_DEVICES=0 torchrun --nproc_per_node=1 scripts/training/grpo/environmental.py <this config>
+
+# --- Model ---
+model_name_or_path: google/gemma-4-26B-A4B-it
+attn_implementation: sdpa
+use_peft: true
+lora_r: 16
+lora_alpha: 32
+lora_target_modules: '.*language_model\.layers\.\d+\.self_attn\.(q_proj|k_proj|v_proj|o_proj)'
+moe_balancing: none
+image_max_soft_tokens: 1120
+
+# --- Environment ---
+environment_type: screen_replay
+max_turns: 4
+environment_kwargs:
+  click_tolerance_px: 20
+  text_match: f1
+  max_view_images: 1
+  images_root: ./data/screen_replay/images
+
+# --- Rollouts ---
+rollout_server_configs:
+- url: "http://localhost:8000"
+  group_port: 51216
+rollout_thinking: false
+rollout_temperature: 1.0
+rollout_top_p: 1.0
+rollout_max_tokens: 400
+rollout_max_episode_tokens: 1600
+max_train_row_tokens: 6144
+rollout_actor_budget: 32
+max_concurrent_rollouts: 32
+rollout_connection_timeout: 180.0
+request_timeout: 300.0
+episode_timeout: 900
+
+# --- Dataset: one screen_replay episode per row (id, prompt, answer, kind, host); images unpacked to images_root ---
+dataset:
+- ./data/screen_replay/train.parquet
+prompt_field: prompt
+max_prompt_length: null
+
+# --- Objective ---
+num_generations: 8
+loss_type: dapo
+beta: 0.0
+num_iterations: 1
+epsilon: 0.2
+use_chunked_grpo_logprobs: false
+isr_geo_band_min: 0.95
+isr_geo_band_max: 1.05
+isr_veto_min: 1.0e-4
+isr_opsm_delta: 0.05
+skip_update_masked_frac: 0.4
+early_stop_on_skipped_updates: true
+early_stop_patience: 5
+scale_rewards: batch
+scale_rewards_std_floor: 0.2
+drop_degenerate_groups: true
+top_entropy_quantile: 1.0
+mask_truncated_completions: false
+
+# --- Training ---
+per_device_train_batch_size: 1
+gradient_accumulation_steps: 32
+max_steps: 395
+learning_rate: 1.0e-05
+lr_scheduler_type: constant_with_warmup
+warmup_steps: 2
+gradient_checkpointing_kwargs:
+  use_reentrant: true
+output_dir: checkpoints/env-grpo-gemma4-screen-replay-lora-ep1
+save_steps: 5
+save_total_limit: 20
+eval_strategy: "no"
+logging_steps: 1
+logging_first_step: true
+report_to: none
+seed: 42
