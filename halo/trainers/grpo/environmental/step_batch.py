@@ -186,6 +186,10 @@ class StepBatchMixin:
     _policy_gradient_seen = False
     _empty_rollout_steps = 0
 
+    # Rows per forward call in the no-grad scoring passes (AsyncRolloutConfig.no_grad_scoring_batch_size);
+    # None keeps per_device_train_batch_size, today's behaviour.
+    _no_grad_scoring_chunk: int | None = None
+
     def _build_training_tensors(
         self,
         rollout_results: list[RolloutResult],
@@ -196,6 +200,10 @@ class StepBatchMixin:
     ) -> dict[str, torch.Tensor]:
         """The phases run in this order on every rank, and every collective sits behind a config- or mode-derived gate:
         a rank-dependent skip or early-out desyncs the world."""
+        # The vision-feature cache (reuse_vision_features) spans exactly this batch: cleared ahead of tokenization,
+        # it is warm for the no-grad pass below and the loss microbatches that follow.
+        if self._vision_feature_cache:
+            self._vision_feature_cache.clear()
         rows, turns_per_traj = self._rows_for_step(rollout_results, num_padding, device)
         # After tokenizing: an episode the template cannot re-render leaves the baseline the waiver reads.
         rewards = F.pad(self._build_rollout_rewards(rollout_results, reasoning_tokens, device, mode), (0, num_padding))
@@ -531,7 +539,13 @@ class StepBatchMixin:
             if vision:
                 taken = select_image_rows(vision, range(input_ids.size(0)) if order is None else order.tolist())
             logps, _, _ = self._get_per_token_logps_and_entropies(
-                model, input_ids, attention_mask, logits_to_keep, compute_entropy=False, **taken
+                model,
+                input_ids,
+                attention_mask,
+                logits_to_keep,
+                batch_size=self._no_grad_scoring_chunk,
+                compute_entropy=False,
+                **taken,
             )
             return logps if order is None else logps[torch.argsort(order)]
         bin_context = None if replay is None else functools.partial(self._replaying_forwards, replay)

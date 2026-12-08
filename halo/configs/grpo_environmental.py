@@ -384,6 +384,59 @@ class AsyncRolloutConfig(
             "See agent-docs/training-methods/async-grpo/monitoring.md#early-stop."
         },
     )
+    reuse_vision_features: bool = field(
+        default=False,
+        metadata={
+            "help": "Image environments: reuse the frozen vision tower's soft-token features per unique image "
+            "within a step, keyed on exact pixel content, so the rows sharing a screenshot (a group's 8 "
+            "replies) and the no-grad plus loss forwards read one cached tower pass instead of re-encoding it "
+            "per row. Exact for a frozen tower and embedder — refused at construction when any vision-path "
+            "parameter trains — and cleared at every batch build. Nothing changes in what is learned. "
+            "See agent-docs/training-methods/async-grpo/performance.md."
+        },
+    )
+    vision_feature_cache_entries: int = field(
+        default=16,
+        metadata={
+            "help": "Under reuse_vision_features: per-step cap on cached images; a call past the cap computes "
+            "uncached rather than evicting. Positive."
+        },
+    )
+    skip_inactive_row_compute: bool = field(
+        default=False,
+        metadata={
+            "help": "Single-process optimization: a train row whose loss contribution is exactly zero (a "
+            "degenerate, invalid or truncated group, or a step the trust-region breaker zeroed: no kept loss "
+            "token, or a zero advantage) runs no loss forward or backward, and a microbatch holding only such "
+            "rows runs none at all. The no-grad scoring pass still covers every row, so the IS ratio, its "
+            "mask stages and the breaker read exactly today's values; gradients, the DAPO normalizer and "
+            "every metric are unchanged. Refused for world_size > 1, num_iterations > 1, misaligned "
+            "accumulation, chunked logprobs, packed microbatches, routing replay, "
+            "loss_forward_importance_weights or top_entropy_quantile < 1."
+        },
+    )
+    no_grad_scoring_batch_size: int | None = field(
+        default=None,
+        metadata={
+            "help": "Rows per forward call in the no-grad scoring passes (the policy recompute and the KL "
+            "reference) in place of per_device_train_batch_size. Rows are independent under no_grad, so "
+            "per-row log-probs are unchanged up to batched-kernel numerics; the transient completion-logits "
+            "plane grows by this factor and is refused when it cannot fit. Unset keeps today's "
+            "per_device_train_batch_size. Try 4-8 on single-GPU image runs. Refused with "
+            "use_chunked_grpo_logprobs or packed microbatches."
+        },
+    )
+    per_call_sdpa_backend: bool = field(
+        default=False,
+        metadata={
+            "help": "Choose SDPA's kernel per attention call by head width, in place of the process-global "
+            "mem-efficient forcing Gemma 4's wide heads install: calls at or under the flash head-dim bound "
+            "(the sliding text layers and the vision tower) regain cuDNN and flash beside mem-efficient, "
+            "wider calls keep the forced kernel, and the math kernel stays excluded everywhere so a masked "
+            "call no kernel takes still fails loud. Kernel numerics differ within floating-point accumulation "
+            "noise: a timing knob, not an exact one."
+        },
+    )
     truncation_alarm_rate: float | None = field(
         default=0.25,
         metadata={
@@ -576,6 +629,50 @@ class AsyncRolloutConfig(
                 "early_stop_on_skipped_updates needs skip_update_masked_frac: the trust-region breaker is "
                 "what skips an update, so without it the condition never holds."
             )
+        require_int(
+            owner,
+            ge=1,
+            vision_feature_cache_entries=self.vision_feature_cache_entries,
+            **present(no_grad_scoring_batch_size=self.no_grad_scoring_batch_size),
+        )
+        if (
+            differs_from_default(self, "vision_feature_cache_entries")
+            and not self.reuse_vision_features
+        ):
+            raise ValueError(
+                f"{owner}: vision_feature_cache_entries is set without reuse_vision_features: nothing reads it. "
+                "Remove it, or set reuse_vision_features."
+            )
+        if self.skip_inactive_row_compute:
+            clashes = []
+            if self.loss_forward_importance_weights:
+                clashes.append("loss_forward_importance_weights (the loss forward builds the IS weights)")
+            if self.packed_microbatch_tokens is not None:
+                clashes.append("packed_microbatch_tokens (its windows own their row sets)")
+            if self.routing_replay != "none":
+                clashes.append(f"routing_replay={self.routing_replay!r} (its masks arm per microbatch)")
+            if clashes:
+                raise ValueError(
+                    f"{owner}: skip_inactive_row_compute cannot run with {'; '.join(clashes)}: a dropped row "
+                    "must leave today's forward program exactly as it was."
+                )
+        if self.no_grad_scoring_batch_size is not None:
+            if self.use_chunked_grpo_logprobs:
+                raise ValueError(
+                    f"{owner}: no_grad_scoring_batch_size has no effect with use_chunked_grpo_logprobs (the "
+                    "chunked sweep owns its own batching); unset it."
+                )
+            if self.packed_microbatch_tokens is not None:
+                raise ValueError(
+                    f"{owner}: no_grad_scoring_batch_size has no effect with packed_microbatch_tokens (the "
+                    "packed bins size their own scoring calls); unset it."
+                )
+            if self.routing_replay != "none":
+                raise ValueError(
+                    f"{owner}: no_grad_scoring_batch_size has no effect with routing_replay="
+                    f"{self.routing_replay!r} (the replay branch scores one microbatch per call at "
+                    "per_device_train_batch_size); unset it."
+                )
         if not isinstance(self.rollout_chat_template_kwargs, Mapping):
             raise ValueError(
                 "rollout_chat_template_kwargs must be a mapping of template variables, got "

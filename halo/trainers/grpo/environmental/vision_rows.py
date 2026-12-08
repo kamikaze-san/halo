@@ -5,6 +5,7 @@ joined ids."""
 
 from collections.abc import Sequence
 from itertools import accumulate
+from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 import torch
@@ -95,6 +96,102 @@ def select_image_rows(vision: dict[str, Any], rows: Sequence[int]) -> dict[str, 
         selected[key] = torch.cat([vision[key][bounds[row] : bounds[row + 1]] for row in rows])
     selected["num_images"] = counts
     return selected
+
+
+def install_vision_feature_cache(model, max_entries: int = 16) -> list:
+    """``reuse_vision_features``: memoize the frozen vision tower's features per unique image, keyed on exact
+    pixel content. Returns the per-step cache (a list the caller clears at every batch build); installing twice
+    on one model returns the cache already in place.
+
+    The wrapper sits on the multimodal model's ``get_image_features`` (the Gemma 4 spelling: a ``vision_tower``
+    beside the language model), whose ``pooler_output`` is one tensor per image, so a call resolves hits and
+    misses per image and its misses still share one tower pass. Features are stored detached: the installer
+    refuses a trainable vision path, so no gradient crossed that boundary before either."""
+    inner = model
+    for _ in range(3):  # PeftModel -> transformers model -> the multimodal model holding the tower
+        if getattr(inner, "vision_tower", None) is not None and callable(getattr(inner, "get_image_features", None)):
+            break
+        inner = getattr(inner, "model", None)
+    if inner is None or getattr(inner, "vision_tower", None) is None:
+        raise ValueError(
+            "reuse_vision_features needs a model exposing get_image_features beside a vision_tower (Gemma 4); "
+            f"got {type(model).__name__}"
+        )
+    trainable = [
+        name
+        for owner_name, owner in (
+            ("vision_tower", inner.vision_tower),
+            ("embed_vision", getattr(inner, "embed_vision", None)),
+        )
+        if owner is not None
+        for name, param in owner.named_parameters()
+        if param.requires_grad
+    ]
+    if trainable:
+        raise ValueError(
+            f"reuse_vision_features refuses a trainable vision path (its features are cached): {trainable[:3]}"
+        )
+    existing = getattr(inner.get_image_features, "_halo_vision_cache", None)
+    if existing is not None:
+        return existing
+    unwrapped = inner.get_image_features
+    # One entry per unique image: (pixels, positions, features).
+    cache: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    def _hit(pixels: torch.Tensor, positions: torch.Tensor) -> torch.Tensor | None:
+        for cached_pixels, cached_positions, features in cache:
+            if (
+                cached_pixels.shape == pixels.shape
+                and bool(torch.equal(cached_pixels, pixels))
+                and bool(torch.equal(cached_positions, positions))
+            ):
+                return features
+        return None
+
+    def get_image_features(pixel_values=None, image_position_ids=None, **kwargs):
+        if (
+            pixel_values is None
+            or image_position_ids is None
+            or pixel_values.dim() != 3
+            or pixel_values.size(0) != image_position_ids.size(0)
+        ):
+            return unwrapped(pixel_values=pixel_values, image_position_ids=image_position_ids, **kwargs)
+        resolved: list[torch.Tensor | None] = []
+        misses: list[int] = []
+        for image in range(pixel_values.size(0)):
+            features = _hit(pixel_values[image], image_position_ids[image])
+            resolved.append(features)
+            if features is None:
+                misses.append(image)
+        if misses:
+            computed = unwrapped(
+                pixel_values=pixel_values[misses], image_position_ids=image_position_ids[misses], **kwargs
+            ).pooler_output
+            # Gemma 4's get_image_features splits the pooled features per image with torch.split, which
+            # returns a tuple; accept both spellings and nothing else.
+            if not isinstance(computed, (list, tuple)) or len(computed) != len(misses):
+                raise RuntimeError(
+                    "reuse_vision_features: get_image_features returned "
+                    f"{type(computed).__name__} of length "
+                    f"{len(computed) if isinstance(computed, (list, tuple)) else '?'} for {len(misses)} image(s); "
+                    "the cache cannot align its per-image features."
+                )
+            for image, features in zip(misses, computed, strict=True):
+                detached = features.detach()
+                resolved[image] = detached
+                if len(cache) < max_entries:
+                    cache.append(
+                        (
+                            pixel_values[image].detach().clone(),
+                            image_position_ids[image].detach().clone(),
+                            detached,
+                        )
+                    )
+        return SimpleNamespace(pooler_output=list(resolved))
+
+    get_image_features._halo_vision_cache = cache
+    inner.get_image_features = get_image_features
+    return cache
 
 
 class ImageRowScoringMixin:

@@ -160,6 +160,45 @@ def _cudnn_version_label(version: int) -> str:
     return f"{version // 10000}.{version % 10000 // 100}.{version % 100}"
 
 
+def install_per_call_sdpa_backend() -> bool:
+    """``per_call_sdpa_backend``: choose SDPA's kernel per attention call by head width, in place of the
+    process-global mem-efficient forcing :func:`patch_sdpa_for_wide_heads` applies for heads past
+    :data:`FLASH_MAX_HEAD_DIM`. A call whose query head width fits the flash bound (Gemma 4's sliding text layers
+    and vision tower) runs under a ``sdpa_kernel`` context re-enabling cuDNN, flash and mem-efficient for that call
+    alone — the context overrides the process-global flags, so the wide-head calls outside it keep the forced
+    mem-efficient kernel, and the math kernel stays excluded everywhere (a masked call no kernel takes must fail
+    loud, not OOM on the score matrix). Idempotent, process-wide once installed; returns whether it was already in
+    place."""
+    import torch.nn.attention
+
+    fn = torch.nn.functional.scaled_dot_product_attention
+    if getattr(fn, "_halo_per_call_sdpa", False):
+        return True
+    allowed = (
+        torch.nn.attention.SDPBackend.CUDNN_ATTENTION,
+        torch.nn.attention.SDPBackend.FLASH_ATTENTION,
+        torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION,
+    )
+    sdpa_kernel = torch.nn.attention.sdpa_kernel
+
+    @functools.wraps(fn)
+    def per_call(query, key, value, *args, **kwargs):
+        if query.shape[-1] > FLASH_MAX_HEAD_DIM or not query.is_cuda:
+            return fn(query, key, value, *args, **kwargs)
+        with sdpa_kernel(allowed):
+            return fn(query, key, value, *args, **kwargs)
+
+    per_call._halo_per_call_sdpa = True
+    torch.nn.functional.scaled_dot_product_attention = per_call
+    if is_global_main_process():
+        logger.info(
+            "Per-call SDPA backend installed: calls with head width <= %d regain cuDNN/flash beside mem-efficient "
+            "for that call, wider calls keep the forced mem-efficient kernel; math stays excluded.",
+            FLASH_MAX_HEAD_DIM,
+        )
+    return True
+
+
 def ensure_cudnn_sdpa_off_on_affected_hopper() -> bool:
     """Turn off cuDNN SDPA alone (flash and mem-efficient stay on) on Hopper under a cuDNN before 9.26, whose SM90
     backward returns NaN in dQ for a call with an explicit mask at a key length 64 mod 128 once a query row's logsumexp

@@ -9,11 +9,13 @@ from trl.extras.profiling import profiling_context
 
 from halo.configs.grpo_environmental import AsyncRolloutConfig
 from halo.diagnostics.phase_timers import Phase
+from halo.diagnostics.step_profile import maybe_install_step_profiler
 from halo.environments.environment_base import EnvironmentBase
 from halo.environments.episodes.messages import task_prompt
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort, stable_reasoning_effort
 from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, resolve_rollout_stop_token_ids
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.attention.backend_setup import install_per_call_sdpa_backend
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -47,7 +49,12 @@ from halo.trainers.grpo.environmental.row_order import LengthOrderedRowsMixin
 from halo.trainers.grpo.environmental.step_batch import BatchBuildFence, StepBatchMixin
 from halo.trainers.grpo.environmental.tool_call_watch import ToolCallParserWatch, build_tool_call_watch
 from halo.trainers.grpo.environmental.trajectory_tokenize import TrajectoryTokenizeMixin
-from halo.trainers.grpo.environmental.vision_rows import ImageRowEncoder, ImageRowScoringMixin
+from halo.trainers.grpo.environmental.vision_rows import (
+    ImageRowEncoder,
+    ImageRowScoringMixin,
+    install_vision_feature_cache,
+    select_image_rows,
+)
 from halo.trainers.grpo.grpo_rules import (
     reject_conflicting_maxrl,
     reject_inert_std_floor,
@@ -58,6 +65,7 @@ from halo.trainers.grpo.on_policy import GenerationRoundMixin, OnPolicyGRPOInitM
 from halo.trainers.grpo.phase_timing import PhaseTimedMixin
 from halo.trainers.grpo.rollout.completions_logging import DecoupledCompletionsLogMixin, unbounded_completion_logs
 from halo.trainers.grpo.row_span_stash import RowSpanStashMixin
+from halo.trainers.metrics.token_metrics import effective_loss_mask
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 
@@ -119,6 +127,10 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     _rollout_backend: str | None = None
     _rollout_routing_replay = False
     _replay_row_spans = False
+    # The single-process speed knobs (AsyncRolloutConfig), each default-off: off is today's behaviour exactly.
+    # _no_grad_scoring_chunk lives on the log-prob scorer mixin, which reads it.
+    _skip_inactive_rows = False
+    _vision_feature_cache: list | None = None
     _tool_call_watch: ToolCallParserWatch | None = None
 
     def __init__(self, *args, **kwargs):
@@ -176,10 +188,12 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
         self._configure_packed_microbatches()
         self._configure_score_centering()
         self._configure_loss_forward_weights()
+        self._configure_speed_options()
         if self._rollout_env.observes_images:
             reject_unsupported_image_environment(self._rollout_env, self.async_config, self.parallelism_config)
             self._image_rows = ImageRowEncoder(self.processing_class)
             self._SCORED_BATCHES_CARRY_IMAGES = True
+        maybe_install_step_profiler(self)
 
     @classmethod
     def declared_row_length(cls, training_config, *sources) -> int | None:
@@ -351,14 +365,131 @@ class DistributedAsyncEnvironmentalGRPOTrainer(
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """The routing mask stays armed through the backward, whose reentrant-GC recompute reads it;
         :meth:`training_step` disarms. A no-op slot of a packed window returns before arming, as the mask it would arm
-        has no forward to consume it."""
+        has no forward to consume it. Under ``skip_inactive_row_compute`` a train microbatch drops the rows whose
+        loss is exactly zero today, and returns no loss at all when it holds nothing else; the no-grad scoring pass
+        above already covered every row, so the IS ratio and its masks read the same values as before."""
         if self._is_noop_slot(model, inputs):
             return self._noop_loss()
+        if self._skip_inactive_rows and model.training and isinstance(inputs, dict):
+            keep = self._active_loss_rows(inputs)
+            if not bool(keep.all()):
+                if not bool(keep.any()):
+                    return self._noop_loss()
+                inputs = self._slice_loss_rows(inputs, keep)
         if self._routing_injector is not None and model.training and isinstance(inputs, dict):
             self._arm_loss_forward_replay(inputs)
         return super().compute_loss(
             model, inputs, return_outputs=return_outputs, num_items_in_batch=num_items_in_batch
         )
+
+    # The per-image vision tensors of a loss microbatch: rebuilt through select_image_rows when rows drop.
+    _LOSS_ROW_VISION_KEYS = ("pixel_values", "image_position_ids", "num_images", "mm_token_type_ids")
+
+    def _active_loss_rows(self, batch: dict) -> torch.Tensor:
+        """The rows whose loss can be non-zero today: a kept loss token and a non-zero advantage. Every other
+        row's tokens enter the loss multiplied by exactly zero, so skipping its forward leaves the gradient, the
+        DAPO normalizer (``num_items_in_batch`` counts kept tokens only) and every metric as they were."""
+        mask = effective_loss_mask({"completion_mask": batch["completion_mask"], "tool_mask": batch["tool_mask"]})
+        keep = mask.bool().any(dim=1)
+        advantages = batch["advantages"]
+        keep = keep & ((advantages != 0).any(dim=-1) if advantages.ndim > 1 else advantages != 0)
+        return keep
+
+    def _slice_loss_rows(self, batch: dict, keep: torch.Tensor) -> dict:
+        """``batch`` reduced to the kept rows: row-aligned tensors and lists sliced, the per-image vision tensors
+        rebuilt through :func:`select_image_rows` (they are concatenated over images, not rows), everything else
+        passed through."""
+        idx = keep.nonzero(as_tuple=True)[0]
+        rows = idx.tolist()
+        width = batch["completion_ids"].size(0)
+        sliced: dict[str, Any] = {}
+        for key, value in batch.items():
+            if key in ("pixel_values", "image_position_ids"):
+                continue  # per-image, rebuilt below
+            if isinstance(value, torch.Tensor):
+                sliced[key] = value if value.ndim == 0 or value.size(0) != width else value[idx]
+            elif isinstance(value, list):
+                sliced[key] = value if len(value) != width else [value[i] for i in rows]
+            else:
+                sliced[key] = value
+        vision = {key: batch[key] for key in self._LOSS_ROW_VISION_KEYS if key in batch}
+        if vision:
+            # select_image_rows owns the vision layout; drop what the generic loop sliced of it
+            # (num_images, mm_token_type_ids) so the slice carries exactly its contract — an
+            # imageless slice holds mm_token_type_ids alone, never num_images without pixel tensors.
+            for key in self._LOSS_ROW_VISION_KEYS:
+                sliced.pop(key, None)
+            sliced.update(select_image_rows(vision, rows))
+        return sliced
+
+    def _configure_speed_options(self) -> None:
+        """The single-process speed knobs of :class:`AsyncRolloutConfig`, each default-off. Refusals run at
+        construction so a silently inert or unsafe knob never reaches a paid step; ``no_grad_scoring_batch_size``
+        is additionally refused by the full-logits memory guard at its wider transient plane."""
+        cfg = self.async_config
+        if cfg.skip_inactive_row_compute:
+            reasons = []
+            if self.accelerator.num_processes > 1:
+                reasons.append(
+                    f"world_size={self.accelerator.num_processes} (a multi-rank run must keep every rank's "
+                    "forwards and collectives aligned)"
+                )
+            if self.num_iterations > 1:
+                reasons.append(f"num_iterations={self.num_iterations}")
+            if self._misaligned_accumulation:
+                reasons.append("gradient_accumulation_steps straddling a generation round")
+            if self._use_chunked_grpo_logprobs:
+                reasons.append(
+                    "use_chunked_grpo_logprobs (the chunked sweep's row spans would not follow the slicing)"
+                )
+            if self.args.top_entropy_quantile < 1.0:
+                reasons.append(
+                    f"top_entropy_quantile={self.args.top_entropy_quantile} (the loss forward's entropy mask "
+                    "reads every row)"
+                )
+            if self.args.entropy_coef:
+                reasons.append(f"entropy_coef={self.args.entropy_coef} (the entropy bonus reads every row)")
+            if self.beta != 0.0:
+                reasons.append(
+                    f"beta={self.beta} (a zero-advantage row still contributes its KL term today; skipping the "
+                    "row would train the reference pull on a data-dependent subset)"
+                )
+            if self._moe_balancing != "none":
+                reasons.append(
+                    f"moe_balancing={self._moe_balancing!r} (bias-based balancing updates router state from "
+                    "which experts the microbatch selects, so dropped rows would change that state)"
+                )
+            if reasons:
+                raise ValueError(f"skip_inactive_row_compute is not supported here: {'; '.join(reasons)}")
+            self._skip_inactive_rows = True
+        if cfg.no_grad_scoring_batch_size is not None:
+            self._no_grad_scoring_chunk = cfg.no_grad_scoring_batch_size
+            if torch.cuda.is_available():
+                head = self.accelerator.unwrap_model(self.model).get_output_embeddings()
+                vocab = head.weight.shape[0] if head is not None else 0
+                # The widest completion plane the no-grad pass can hold at once: chunk rows of the loss width.
+                tokens = max(
+                    getattr(self._loss_logits_width(), "width", None) or 0,
+                    (cfg.rollout_max_tokens or 0) + 1,
+                    (cfg.max_train_row_tokens or 0) + 1,
+                )
+                needed = self._no_grad_scoring_chunk * tokens * vocab * self._full_logits_bytes_per_logit
+                free = torch.cuda.mem_get_info()[0]
+                if vocab and needed > 0.5 * free:
+                    raise ValueError(
+                        f"no_grad_scoring_batch_size={self._no_grad_scoring_chunk} would hold about "
+                        f"{needed / 2**30:.1f} GiB of completion logits at once ({self._no_grad_scoring_chunk} rows "
+                        f"x {tokens} tokens x {vocab} vocab x "
+                        f"{self._full_logits_bytes_per_logit} bytes) against {free / 2**30:.1f} GiB free; lower it."
+                    )
+        if cfg.reuse_vision_features:
+            if not self._rollout_env.observes_images:
+                raise ValueError("reuse_vision_features is for image environments; this run's observes none")
+            self._vision_feature_cache = install_vision_feature_cache(
+                unwrap_framework_wrappers(self.model), max_entries=cfg.vision_feature_cache_entries
+            )
+        if cfg.per_call_sdpa_backend:
+            install_per_call_sdpa_backend()
 
     def log(self, logs: dict[str, float], start_time: float | None = None) -> None:
         mode = "eval" if not self.model.training else "train"
