@@ -18,6 +18,7 @@ from halo.environments.tasks.coding.swe import SweEnvironment
 from halo.environments.tasks.qa import ExamQAEnvironment, build_qa_search_environment
 from halo.environments.tasks.screen_step import ScreenStepEnvironment
 from halo.environments.tasks.screen_replay import ScreenReplayEnvironment
+from halo.environments.tasks.screen_mixed import ScreenMixedEnvironment
 from halo.environments.tools.definitions import NativeToolRegistry
 from halo.environments.tools.toolsets import (
     build_code_tools,
@@ -139,6 +140,7 @@ def _register_builtins():
     register_environment("exam_qa", lambda c: ExamQAEnvironment(**c))
     register_environment("screen_step", lambda c: ScreenStepEnvironment(**c))
     register_environment("screen_replay", lambda c: ScreenReplayEnvironment(**c))
+    register_environment("screen_mixed", lambda c: ScreenMixedEnvironment(**c))
 
 
 _register_builtins()
