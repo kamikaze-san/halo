@@ -32,7 +32,7 @@ Read these in order, because the strongest claim is the last one and the earlier
 
 **3.1 Browser-free `screen_step` eval (the command the organizers rerun).** 226 held-out single-step screens (github, amazon, arxiv), strict grading (click must land in the target box, typed text must match exactly), 3 samples per screen at temperature 1.0, base and adapter served identically. Mean success: base 0.358, adapter 0.370; paired difference +0.012 (33 screens better, 31 worse, 162 tied). By action type the adapter picks where to click much better (0.230 to 0.393 on 61 click screens); scrolling goes 0.300 to 0.263 (90 screens), and the 20 "final answer" screens score 0 for both because strict text match cannot be met. The biggest differences show up in the live runs below, in how the model behaves over a whole task (3.3, 3.5).
 
-**3.2 Held-out replay (51 recorded episodes, never trained on).** Success rate, full-precision vLLM, adapters applied as LoRA:
+**3.2 Held-out replay (51 recorded episodes, never trained on).** Our own set, not a public benchmark: 51 whole-task episodes (task text, start page and goal page, 1 to 6 moves needed, at most 7 turns) on 18 sites held out from training (seekingalpha 6, bestbuy 5, marketwatch 5, nbcnews 4, huffpost 4, nature 4, and 12 other sites with 1 to 3 each), replayed on Firecrawl-captured pages. Success rate, full-precision vLLM, adapters applied as LoRA:
 
 | Model | Held-out success |
 |---|---|
