@@ -56,8 +56,7 @@ from halo.data.render_columns import (
     render_column_checks_across_ranks,
 )
 from halo.data.sources.paths import TRAIN_TEST_SPLITS
-from halo.data.vlm_detection import reject_audio_columns
-from halo.data.vlm_render import extract_conversation_images
+from halo.data.vlm_detection import reject_audio_columns, reject_image_columns
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -249,20 +248,16 @@ def server_requirements(async_config: AsyncRolloutConfig, environment, model) ->
     )
 
 
-def verify_served_template(async_config: AsyncRolloutConfig, environment, tokenizer, *, vlm_run: bool = False) -> None:
-    """COLLECTIVE. Reads the two contracts a run can tell apart: two drawn levels, or a fixed level against none.
-    A vision run's text renders in parts form here, as its training re-render hands it to the template and as the
-    server turns the request's strings into: Gemma 4's template spaces the two forms of a system turn differently."""
+def verify_served_template(async_config: AsyncRolloutConfig, environment, tokenizer) -> None:
+    """COLLECTIVE. Reads the two contracts a run can tell apart: two drawn levels, or a fixed level against none."""
     levels = list(resolve_run_efforts(async_config, environment).values())[:2]
     efforts = levels if len(levels) == 2 or levels[0].level is None else [levels[0], None]
     system = [{"role": "system", "content": environment.system_prompt}] if environment.system_prompt else []
     messages = [*system, {"role": "user", "content": "Probe."}]
 
-    rendered = extract_conversation_images(messages)[0] if vlm_run else messages
-
     def trainer_prompt_ids(effort) -> list[int]:
         kwargs = rollout_template_kwargs(async_config.rollout_chat_template_kwargs, effort.level if effort else None)
-        text = tokenizer.apply_chat_template(rendered, tokenize=False, add_generation_prompt=True, **kwargs)
+        text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, **kwargs)
         return tokenizer(text, add_special_tokens=False)["input_ids"]
 
     verify_server_chat_template(
@@ -504,7 +499,7 @@ def main():
     processing_class = install_resolved_tokenizer(processing_class, tokenizer) if observes_images else tokenizer
 
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
-    apply_vision_options(args, model, model_config, processing_class, is_vlm=observes_images)
+    apply_vision_options(args, model, model_config, processing_class, is_vlm=observes_images, dataset=ds)
     log_model_info(model, tokenizer)
 
     processed_ds = process_dataset(args, tokenizer, ds)
@@ -549,7 +544,7 @@ def main():
             backend=async_config.rollout_backend,
             connection_timeout=async_config.rollout_connection_timeout,
         )
-    verify_served_template(async_config, probe_env, tokenizer, vlm_run=is_vlm)
+    verify_served_template(async_config, probe_env, tokenizer)
     # The IS ratio divides by the engine's logprobs: they must be the sampling distribution's.
     verify_sampler_logprob_reference(
         async_config.get_server_urls(),

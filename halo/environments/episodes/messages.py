@@ -184,10 +184,21 @@ def is_silent_turn(message: Message, carried: bool) -> bool:
     the view does not carry (``carried``)."""
     return (
         (message.truncated or message.empty)
-        and not message.content.strip()
+        and not message_text(message.content).strip()
         and not message.tool_calls
         and not (carried and message.thinking)
     )
+
+
+def _joined_user_content(first: Any, second: Any) -> Any:
+    """Two user turns as one: strings joined by a blank line; with content parts, the second's parts follow the first's."""
+    if isinstance(first, str) and isinstance(second, str):
+        return f"{first}\n\n{second}"
+    return [*_as_parts(first), {"type": "text", "text": "\n\n"}, *_as_parts(second)]
+
+
+def _as_parts(content: Any) -> list[dict[str, Any]]:
+    return [{"type": "text", "text": content}] if isinstance(content, str) else list(content)
 
 
 def _shown_turns(messages: Sequence[Message], carry_reasoning: bool) -> list[tuple[Message, bool]]:
@@ -204,7 +215,7 @@ def _shown_turns(messages: Sequence[Message], carry_reasoning: bool) -> list[tup
             continue
         previous = shown[-1][0] if shown else None
         if left_out and message.role == "user" and previous is not None and previous.role == "user":
-            shown[-1] = (replace(previous, content=f"{previous.content}\n\n{message.content}"), False)
+            shown[-1] = (replace(previous, content=_joined_user_content(previous.content, message.content)), False)
         else:
             shown.append((message, carried))
         left_out = False

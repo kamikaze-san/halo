@@ -65,6 +65,17 @@ def test_a_message_with_parts_keeps_them_through_to_dict_from_dict_and_the_engin
     assert viewed.content == message.content
 
 
+def test_a_nudge_after_a_silent_turn_joins_a_screenshot_turn_without_losing_its_image():
+    messages = [Message.user(_observation(text="goal")), Message.assistant("", empty=True), Message.user("try again")]
+
+    [joined] = engine_view(messages, carry_reasoning=False)
+
+    assert len(message_images(joined.content)) == 1
+    assert message_text(joined.content) == "goal\n\ntry again"
+    plain = engine_view([Message.user("goal"), Message.assistant("", empty=True), Message.user("try again")], False)
+    assert [m.content for m in plain] == ["goal\n\ntry again"]
+
+
 def test_appending_to_the_last_user_turn_adds_a_text_part_to_a_part_list_and_extends_a_string():
     parts = Trajectory(messages=[Message.system("s"), Message.user(_observation(text="goal"))])
     parts.append_to_last_user(" (step 2)")
