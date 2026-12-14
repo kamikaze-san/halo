@@ -97,7 +97,7 @@ finetune:
     - "Firecrawl: web page snapshots for page-graph progress rows"
   eval_command: "bash competition/reproduce_eval.sh"  # EVAL ONLY (White Circle §251); accepts MODEL/BASE_URL or --model/--base_url
   eval_data: "kamikaze-san/halo-screen-steps-v8"       # split: screen_steps_v8/test_human.parquet
-  post: "https://x.com/<X_HANDLE>/status/<TWEET_ID>"  # X post linking writeup (ONLY USER CAN SUPPLY)
+  post: "https://x.com/greyprinzo/status/2132313177958576153"  # X post linking writeup
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -115,7 +115,7 @@ partner:
 # ------------------------------------------------------------------------------------------------------------
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
-final_review: false  # Flip to true ONLY on the final push to the public fork after all checks pass
+final_review: true
 
 trajectories:
   - "https://huggingface.co/datasets/kamikaze-san/halo-gemma-screen-agent-trajectories/resolve/main/trajectories.tar.gz"  # Trufflehog-scanned & redacted (ONLY USER CAN SUPPLY)
