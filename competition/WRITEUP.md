@@ -1,7 +1,7 @@
 # Screenshot-only browser agent: on-policy GRPO on Gemma 4 26B-A4B with Halo
 
 Team lead: @kamikaze-san
-Track: ft-gemma (post-training). Built with Halo (White Circle).
+Track: ft-gemma (post-training). Built with Halo (White Circle). Best-use tracks: Firecrawl (page-graph partial-credit environments) and Modal.
 
 
 ## 1. What we did and why
@@ -10,13 +10,20 @@ Base model: google/gemma-4-26B-A4B-it. Task: act as a browser agent that sees on
 
 Why it matters: most web agents lean on the DOM or an accessibility tree. A screenshot-only agent needs no per-site parsing and works on pages with canvases, odd widgets and anti-scraping markup, but small open models make many wrong first moves on a page (not clicking a search box before typing, scrolling when they should click, declaring done too early). That is a per-step, checkable behaviour, which suits GRPO.
 
+**What is new here.** Two things, both about the reward and where the training data comes from, not about "we fine-tuned a model":
+
+1. **Partial credit from a page graph built with Firecrawl.** Human trajectories give one correct action per screen, but on most real pages several moves are good (a different link that also leads toward the goal, a scroll that reveals it). We used Firecrawl to capture live pages together with the bounding boxes of their links, linked them into a graph per site (135 domains in the final training rows), and turned that graph into a **progress reward**: a click or scroll earns credit in proportion to how much it shortens the path to the goal page, instead of 0/1 for matching one recorded action. That gives dense, deterministic, checkable reward for many real pages without running a browser during RL.
+2. **One policy, three kinds of training source.** Beyond the graph rows, training also draws on replayed multi-step human episodes (recorded screens, partial credit for each step) and, in the last stage, on live WebHarbor sandbox sites, so the policy sees recorded pages, graph-built pages and live sites together.
+
+Honest scope: we did not run an ablation that isolates the partial-credit reward, so we do not claim it is what produced the live-agent gains in section 3; we claim the method and show what the resulting model does. The Halo changes that made image-based environmental GRPO possible are a supporting patch, described at the end of section 2.
+
 ## 2. Method
 
-- **What we added to Halo (a side note, not the focus).** Stock Halo (competition branch, base commit db5cca3f2f5) rejects image columns in its environmental and online GRPO trainers. We modified our copy of Halo so the offline and async environmental GRPO trainers accept screenshots, and added a `screen_step` environment (plus a whole-task replay environment and a live sandbox environment built on top of it). This is a patch in our public fork, **not merged upstream and not part of official Halo**; we have not opened a PR. A separate upstream PR (whitecircle/halo #356, by another contributor) adds image groups to *offline* GRPO only; our work was done independently and also covers the environmental/async trainer. Without our patch the training here cannot be reproduced on stock Halo. Halo's environmental GRPO did not accept images. We added screenshot observations (image content parts, per-turn image batching) to the offline and async environmental GRPO trainers, and a `screen_step` environment. This patch lives in our fork and is not upstreamed.
-- **Rewards (kept simple).** One step = one recorded page state and the task. Reward = whether the action matches what a human did there, plus **partial credit** for moves that make progress on a page graph: for pages where the recorded human move is not the only good one, the environment knows the link/scroll graph of the site and rewards a move by how much it shortens the path to the goal page. This is the part that goes beyond human-action matching.
+- **Reward: human match plus partial credit (the main idea).** One step = one recorded page state and the task. Reward = whether the action matches what a human did there, plus **partial credit** for moves that make progress on a page graph: for pages where the recorded human move is not the only good one, the environment knows the link/scroll graph of the site and rewards a move by how much it shortens the path to the goal page. This is the part that goes beyond human-action matching.
 - **Page graph from Firecrawl.** We captured live pages and their link bounding boxes with Firecrawl (about 2,363 credits for the graph rows) and built deterministic progress rows from them. The live-eval Firecrawl Browser Sandbox runs (105 episodes) used about 130 more credits.
 - **Training.** LoRA r=16, alpha=32 on the language self-attention projections (11.5M parameters, 0.04% of the model); vision encoder, experts, embeddings and head frozen. 4 screens x 8 tries per step, constant LR 1e-5 after warmup, 1,120 image tokens. Later runs add MLP targets and replayed plus live sandbox-site rows.
 - **Two serving problems found and worked around.** (1) vLLM 0.32.0's Model Runner V2 drops Gemma 4's bidirectional image attention above 1,024 image tokens, so the server's probabilities disagree with Transformers; we serve with `VLLM_USE_V2_MODEL_RUNNER=0` (White Circle approved). (2) Pushing weights to the server in bf16 rounds away part of small LoRA deltas; we evaluate with the adapter applied cleanly (LoRA modules in vLLM) and the same serving flags for base and trained.
+- **Halo changes (supporting patch, not the focus).** Stock Halo (competition branch, base commit db5cca3f2f5) rejects image columns in its environmental and online GRPO trainers. We modified our copy of Halo so the offline and async environmental GRPO trainers accept screenshots, and added a `screen_step` environment (plus a whole-task replay environment and a live sandbox environment built on top of it). This is a patch in our public fork, **not merged upstream and not part of official Halo**; we have not opened a PR. A separate upstream PR (whitecircle/halo #356, by another contributor) adds image groups to *offline* GRPO only; our work was done independently and also covers the environmental/async trainer. Without our patch the training here cannot be reproduced on stock Halo.
 
 ## 3. Results
 

@@ -21,12 +21,14 @@ partner_tracks:
 title: "Screenshot-based environmental GRPO on Gemma 4 26B-A4B for browser step prediction"
 
 description: >-
-  Added native screenshot observation support to Halo's offline and async environmental GRPO trainers
-  (content parts with image tensors, per-turn image batching, and the screen_step environment with both
-  human-action and page-graph progress rewards) and post-trained google/gemma-4-26B-A4B-it with LoRA
-  (r=16, alpha=32; attention-only for the first stages, attention+MLP for the last) with environmental/async GRPO on replayed screens, page-graph rows and live WebHarbor sandboxes built from screen_steps_v8. Also identified and worked
-  around vLLM 0.32.0 Model Runner V2 dropping bidirectional image attention above 1024 image tokens
-  (VLLM_USE_V2_MODEL_RUNNER=0) and RTX PRO 6000 FlexAttention shared-memory limits (HALO_FLEX_SLIDING=0).
+  Partial-credit RL environments from real web pages: Firecrawl captures of live pages and their link bounding
+  boxes are turned into a page graph per site (135 domains), and a screenshot-only Gemma 4 26B-A4B agent is trained
+  with on-policy GRPO to take moves that shorten the path to the goal page (progress reward on top of matching the
+  recorded human action), mixed with replayed human episodes and live WebHarbor sandboxes (LoRA r=16, alpha=32;
+  attention-only first, attention+MLP last). Supporting work: native screenshot support in Halo's offline and async
+  environmental GRPO trainers (our fork, not upstreamed), and workarounds for vLLM 0.32.0 Model Runner V2 dropping
+  bidirectional image attention above 1024 image tokens (VLLM_USE_V2_MODEL_RUNNER=0) and RTX PRO 6000 FlexAttention
+  shared-memory limits (HALO_FLEX_SLIDING=0). No ablation isolates the partial-credit reward.
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
