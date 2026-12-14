@@ -1,0 +1,141 @@
+#!/usr/bin/env python
+"""``screen_step``: the screenshot reaches the engine once, and the one action is graded against the human's."""
+
+import base64
+import io
+import json
+
+import pytest
+from PIL import Image
+
+from halo.environments.episodes.messages import message_images, message_text
+from halo.environments.tasks.screen_step import (
+    SCREENSHOT_KEY,
+    ScreenStepEnvironment,
+    load_expected,
+    parse_action,
+    score_action,
+)
+
+
+def shot():
+    b = io.BytesIO()
+    Image.new("RGB", (200, 100), "white").save(b, "JPEG")
+    return base64.b64encode(b.getvalue()).decode()
+
+
+CLICK = {"name": "click", "params": {"x": 30, "y": 30}, "bbox": [20, 20, 40, 20], "width": 200, "height": 100}
+
+
+def reply(**action):
+    return json.dumps({"thought": "t", "action": action})
+
+
+def play(answer, text, env=None, **ctx):
+    env = env or ScreenStepEnvironment()
+    ids, [first] = env.reset(["Task: x\nNext step JSON:"], [{SCREENSHOT_KEY: shot(), "answer": json.dumps(answer)}])
+    [step] = env.step(ids, [text], [ctx] if ctx else None)
+    return first, step
+
+
+def test_the_first_observation_carries_the_text_and_the_screenshot_once():
+    first, _ = play(CLICK, reply(name="click", point=[300, 150]))
+    system, user = first.observation
+    assert system["role"] == "system" and message_text(user["content"]).startswith("Task: x")
+    assert [im.size for im in message_images(user["content"])] == [(200, 100)]
+
+
+def test_one_turn_ends_the_episode_and_a_click_inside_the_box_scores():
+    # [y, x] = [300, 150] on the 0-1000 grid is pixel (30, 30)
+    _, step = play(CLICK, reply(name="click", point=[300, 150]))
+    assert step.done and not step.truncated and step.trajectory.total_reward == 1.0
+    assert "answer" not in step.trajectory.info["context"] and SCREENSHOT_KEY not in step.trajectory.info["context"]
+
+
+def test_the_point_order_is_y_then_x():
+    assert play(CLICK, reply(name="click", point=[150, 300]))[1].trajectory.total_reward == 0.0
+
+
+@pytest.mark.parametrize("tolerance,reward", [(0, 0.0), (20, 1.0)])
+def test_tolerance_widens_the_box(tolerance, reward):
+    env = ScreenStepEnvironment(click_tolerance_px=tolerance)
+    assert (
+        play(CLICK, reply(name="click", point=[300, 350]), env)[1].trajectory.total_reward == reward
+    )  # pixel x 70, box ends at 60
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "no json here",
+        '{"action": 3}',
+        reply(name="scroll", direction="down"),
+        reply(name="click", point=["a", 1]),
+        reply(name="click"),
+    ],
+)
+def test_an_unusable_or_other_action_scores_zero(text):
+    assert play(CLICK, text)[1].trajectory.total_reward == 0.0
+
+
+def test_scroll_goto_key_and_text():
+    s = load_expected({"name": "scroll_at", "params": {"delta_y": 400}})
+    assert (
+        score_action({"name": "scroll", "direction": "down"}, s) == 1.0
+        and score_action({"name": "scroll", "direction": "up"}, s) == 0.0
+    )
+    g = load_expected({"name": "goto", "params": {"url": "https://www.example.org/a"}})
+    assert (
+        score_action({"name": "goto", "url": "example.org/b?x=1"}, g) == 1.0
+        and score_action({"name": "goto", "url": "https://example.com"}, g) == 0.0
+    )
+    k = load_expected({"name": "keyboard_press", "params": {"key": "Enter"}})
+    assert score_action({"name": "keyboard_press", "key": "enter"}, k, text_match="f1") == 1.0
+    t = load_expected({"name": "keyboard_type", "params": {"text": "red running shoes"}})
+    assert score_action({"name": "keyboard_type", "text": "running shoes"}, t) == 0.0
+    assert score_action({"name": "keyboard_type", "text": "running shoes"}, t, text_match="f1") == pytest.approx(0.8)
+    m = load_expected({"name": "send_msg_to_user", "params": {"msg": "[ANSWER] 42 dollars"}})
+    assert (
+        score_action({"name": "send_msg_to_user", "text": "[ANSWER] seven"}, m) == 0.0
+    )  # sending any message is not enough
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"name": "click", "params": {}, "bbox": None, "width": 1, "height": 1},
+        {"name": "scroll", "params": {"delta_y": 0}},
+        {"name": "send_msg_to_user", "params": {"msg": "[EXIT]"}},
+        {"name": "drag", "params": {}},
+    ],
+)
+def test_an_ungradable_row_raises_at_reset(bad):
+    with pytest.raises(ValueError):
+        ScreenStepEnvironment().reset(["p"], [{SCREENSHOT_KEY: shot(), "answer": json.dumps(bad)}])
+
+
+def test_a_row_without_a_screenshot_raises():
+    with pytest.raises(ValueError, match=SCREENSHOT_KEY):
+        ScreenStepEnvironment().reset(["p"], [{"answer": json.dumps(CLICK)}])
+
+
+@pytest.mark.parametrize("text,ctx", [("", {}), ('{"thought": "cut', {"finish_reason": "length"})])
+def test_an_empty_or_cut_turn_ends_truncated_with_zero(text, ctx):
+    _, step = play(CLICK, text, **ctx)
+    assert (
+        step.done
+        and step.truncated
+        and step.trajectory.total_reward == 0.0
+        and step.trajectory.messages[-1].untrainable
+    )
+
+
+def test_trailing_comma_is_forgiven():
+    assert parse_action('{"action": {"name": "scroll", "direction": "down",},}') == {
+        "name": "scroll",
+        "direction": "down",
+    }
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
