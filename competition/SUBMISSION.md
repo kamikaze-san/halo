@@ -1,5 +1,7 @@
 # Submission
 
+Branch to judge: `final` in https://github.com/kamikaze-san/halo (our code is on the `final` branch, not `competition`; everything is under `competition/`).
+
 ## Track
 
 - Track: ft-gemma

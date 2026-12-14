@@ -1,6 +1,7 @@
 # Screenshot-only browser agent: on-policy GRPO on Gemma 4 26B-A4B with Halo
 
 Team lead: @kamikaze-san
+Branch to judge: `final` in https://github.com/kamikaze-san/halo (our code is on the `final` branch, not `competition`; everything is under `competition/`).
 Track: ft-gemma (post-training). Built with Halo (White Circle). Partner tracks we also enter: Firecrawl (the page graphs) and Modal (all GPU work).
 
 
