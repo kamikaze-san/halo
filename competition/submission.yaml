@@ -21,14 +21,14 @@ partner_tracks:
 title: "Screenshot-based environmental GRPO on Gemma 4 26B-A4B for browser step prediction"
 
 description: >-
-  Partial-credit RL environments from real web pages: Firecrawl captures of live pages and their link bounding
+  RL environments from real web pages that reward every good move: Firecrawl captures of live pages and their link bounding
   boxes are turned into a page graph per site (135 domains), and a screenshot-only Gemma 4 26B-A4B agent is trained
-  with on-policy GRPO to take moves that shorten the path to the goal page (progress reward on top of matching the
-  recorded human action), mixed with replayed human episodes and live WebHarbor sandboxes (LoRA r=16, alpha=32;
+  with on-policy GRPO, rewarding any move that lowers the graph distance to the goal page (progress rows) as well as
+  matching the recorded human action, mixed with replayed human episodes and live WebHarbor sandboxes (LoRA r=16, alpha=32;
   attention-only first, attention+MLP last). Supporting work: native screenshot support in Halo's offline and async
   environmental GRPO trainers (our fork, not upstreamed), and workarounds for vLLM 0.32.0 Model Runner V2 dropping
   bidirectional image attention above 1024 image tokens (VLLM_USE_V2_MODEL_RUNNER=0) and RTX PRO 6000 FlexAttention
-  shared-memory limits (HALO_FLEX_SLIDING=0). No ablation isolates the partial-credit reward.
+  shared-memory limits (HALO_FLEX_SLIDING=0). No ablation isolates the progress reward.
 
 base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
@@ -155,7 +155,7 @@ limitations: >-
   adapter is statistically indistinguishable from the base model (0.370 vs 0.358, 95% CI of the difference
   -0.032 to +0.058); the clear gain is on click screens and in live-browser behaviour (fewer invalid actions
   and loops), which is measured with LLM judges on 180 live tasks and is not significant either (see writeup).
-  Training mixes replayed multi-step episodes, partial-credit page-graph rows and live WebHarbor sandboxes, so
+  Training mixes replayed multi-step episodes, page-graph progress rows and live WebHarbor sandboxes, so
   the reproduce_train.sh single-node wrapper is an equivalent but not rerun-verified path; the exact runs used
   competition/stages/modal/grpo_modal.py. Replay screenshots are third-party site captures and are not published
   (the dataset keeps text rows, human-step images and episode metadata only). General-capability benchmarks were

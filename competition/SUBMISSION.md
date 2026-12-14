@@ -4,13 +4,13 @@
 
 - Track: ft-gemma
 - Model: google/gemma-4-26B-A4B-it
-- Best-use tracks: firecrawl, modal
+- Partner tracks (entered in addition to ft-gemma): firecrawl, modal
 - Team lead: @kamikaze-san
 - Branch of the public fork that holds the final code: `final` (public fork kamikaze-san/halo)
 
 ## What changed and why
 
-The new part is the reward and where the training data comes from: we used Firecrawl to capture real pages with their link bounding boxes, built a page graph per site (135 domains), and gave partial credit for moves that shorten the path to the goal page, on top of matching the recorded human action. Training mixes those graph rows with replayed human episodes and live WebHarbor sandboxes (on-policy GRPO, Gemma 4 26B-A4B, screenshot-only agent). Supporting work: Halo's environmental GRPO did not accept images, so we patched our copy (not merged upstream, not official Halo), and we worked around two serving problems (vLLM 0.32.0 Model Runner V2 with large Gemma 4 images; bf16 rounding of LoRA updates). We did not run an ablation isolating the partial-credit reward.
+The new part is the reward and where the training data comes from: we used Firecrawl to capture real pages with their link bounding boxes, built a page graph per site (135 domains), and gave full reward to every move that gets closer to the goal page (not only the one click a human happened to record). Training mixes those graph rows with replayed human episodes and live WebHarbor sandboxes (on-policy GRPO, Gemma 4 26B-A4B, screenshot-only agent). Supporting work: Halo's environmental GRPO did not accept images, so we patched our copy (not merged upstream, not official Halo), and we worked around two serving problems (vLLM 0.32.0 Model Runner V2 with large Gemma 4 images; bf16 rounding of LoRA updates). We did not run an ablation isolating the partial-credit reward.
 
 ## Result
 
