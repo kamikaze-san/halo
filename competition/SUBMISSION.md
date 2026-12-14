@@ -23,7 +23,7 @@ bash competition/reproduce_train.sh
 bash competition/reproduce_eval.sh
 ```
 
-2 GPUs (RTX PRO 6000), about 300 minutes for the last stage. The exact runs used `competition/stages/modal/grpo_modal.py` (Modal); `reproduce_train.sh` is the single-node wrapper (not rerun end to end). Stage code, live-eval harness, graph/screen env builders and results are under `competition/stages/` and `competition/artifacts/`.
+2 GPUs (RTX PRO 6000), about 300 minutes for the last stage. Exact runs: `competition/stages/modal/grpo_modal.py`; `reproduce_train.sh` is the single-node wrapper (not rerun end to end).
 
 ## What it builds on
 
