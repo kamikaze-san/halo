@@ -137,6 +137,7 @@ artifacts:
 agents:
   - {name: "Claude Code", model: "Claude Sonnet 5.5 (most turns); Claude Opus 5.5 for some review turns"}
   - {name: "Antigravity CLI", model: "Gemini 4 Hydrogen"}
+  - {name: "Mistral Vibe", model: "mistral-large-4-0, zai-glm-5-3 (and -flash), deepseek-v4-1-flash; delegated review, labelling and build tasks; sessions are in the trajectories archive under vibe/"}
 
 notes: >-
   Two environment variables are required for Gemma 4 on stock Halo 1.3.0 / vLLM 0.32.0 with 1120 image tokens
