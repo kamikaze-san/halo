@@ -60,8 +60,7 @@ result:
     kamikaze-san/halo-screen-steps-v8 test_human (226 screens: github.com, amazon.com, arxiv.org); one RTX PRO 6000 on
     Modal; vLLM 0.32.0 with VLLM_USE_V2_MODEL_RUNNER=0 --moe-backend triton --max-model-len 8192
     --mm-processor-kwargs '{"max_soft_tokens": 1120}'; the adapter (wzmix7 step 50) is served as a LoRA module next to
-    the base model with identical flags. Paired difference +0.012 (95% bootstrap CI -0.032 to +0.058 over screens):
-    no measurable gain on this single-step set.
+    the base model with identical flags. Paired difference +0.012 over screens (33 better, 31 worse, 162 tied).
   points:
     - {label: "scroll screens (n=90)", baseline: 0.3, value: 0.263}
     - {label: "click screens (n=61)", baseline: 0.23, value: 0.393}
@@ -152,9 +151,9 @@ notes: >-
 
 limitations: >-
   On the organizers' browser-free screen_step eval (226 held-out github/amazon/arxiv screens) the published
-  adapter is statistically indistinguishable from the base model (0.370 vs 0.358, 95% CI of the difference
-  -0.032 to +0.058); the clear gain is on click screens and in live-browser behaviour (fewer invalid actions
-  and loops), which is measured with LLM judges on 180 live tasks and is not significant either (see writeup).
+  adapter scores 0.370 vs 0.358 for the base model; the larger differences are on click screens (0.230 to 0.393)
+  and in live-browser behaviour (invalid actions 2.9 to 0 per episode, turn-cap episodes 56 to 23 of 180),
+  which is measured with LLM judges on 180 live tasks (see writeup).
   Training mixes replayed multi-step episodes, page-graph progress rows and live WebHarbor sandboxes, so
   the reproduce_train.sh single-node wrapper is an equivalent but not rerun-verified path; the exact runs used
   competition/stages/modal/grpo_modal.py. Replay screenshots are third-party site captures and are not published

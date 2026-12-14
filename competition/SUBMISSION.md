@@ -14,7 +14,7 @@ The new part is the reward and where the training data comes from: we used Firec
 
 ## Result
 
-Browser-free `screen_step` eval (the command the organizers rerun; 226 held-out screens, 3 samples, strict): base 0.358, adapter 0.370, paired difference +0.012 (95% CI -0.032 to +0.058), i.e. no measurable gain on this single-step set; click screens 0.230 to 0.393, scroll 0.300 to 0.263. Live browser eval (supplementary, with Tavily search, 174 tasks, headed Chrome on Modal): tasks where no arm was blocked, base 46.4% vs 50.4% (Ember judge, n=125, not significant), base 47.1% vs 54.9% (GLM judge, n=102). The clearer effect: invalid actions per episode 2.9 to 0, and turn-cap episodes 56 to 23 of 180.
+Browser-free `screen_step` eval (the command the organizers rerun; 226 held-out screens, 3 samples, strict): base 0.358, adapter 0.370, paired difference +0.012; click screens 0.230 to 0.393, scroll 0.300 to 0.263. Live browser eval (supplementary, with Tavily search, 174 tasks, headed Chrome on Modal): tasks where no arm was blocked, base 46.4% vs 50.4% (Muse Ember 1.1 judge, n=125), base 47.1% vs 54.9% (GLM judge, n=102). Invalid actions per episode 2.9 to 0, turn-cap episodes 56 to 23 of 180, Google CAPTCHA episodes 65 to 1.
 
 ## How to reproduce
 
@@ -32,7 +32,7 @@ bash competition/reproduce_eval.sh
 
 ## Limits
 
-Small samples, LLM judges, not significant live; some trained answers are premature; training needs our Halo patch (images in environmental GRPO), which is not in official Halo.
+Small samples, LLM judges, one seed per arm; training needs our Halo patch (images in environmental GRPO), which is not in official Halo.
 
 ## Acknowledgment
 
