@@ -23,6 +23,7 @@ from halo.environments.episodes.messages import Message, message_images, message
 from halo.environments.rollouts.episode_loop import RolloutResult
 from halo.environments.tasks.screen_step import SCREENSHOT_KEY, ScreenStepEnvironment
 from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_trainable_vision_tower,
     reject_unsupported_image_environment,
     reject_whole_trajectory_render_of_rewritten_view,
 )
@@ -251,6 +252,20 @@ def test_an_image_run_refuses_what_would_score_rows_without_their_pixels(overrid
         reject_unsupported_image_environment(
             ScreenStepEnvironment(), config, types.SimpleNamespace(**{**flags, **layout})
         )
+
+
+@pytest.mark.parametrize(
+    "use_peft, freeze, refused",
+    [(False, False, True), (False, True, False), (True, False, False), (True, True, False)],
+    ids=["full-fine-tune-trains-tower", "full-fine-tune-frozen-tower", "adapters", "adapters-frozen-tower"],
+)
+def test_a_full_fine_tune_of_an_image_run_must_freeze_the_vision_tower(use_peft, freeze, refused):
+    env = ScreenStepEnvironment()
+    if refused:
+        with pytest.raises(ValueError, match="freeze_vision_tower"):
+            reject_trainable_vision_tower(env, use_peft=use_peft, freeze_vision_tower=freeze)
+    else:
+        reject_trainable_vision_tower(env, use_peft=use_peft, freeze_vision_tower=freeze)
 
 
 def test_an_image_environment_needs_per_turn_rows():

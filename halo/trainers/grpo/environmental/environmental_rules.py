@@ -79,6 +79,17 @@ def reject_unsupported_image_environment(env, async_config, parallelism_config) 
         raise ValueError(f"{type(env).__name__} observes images, which does not support: {'; '.join(reasons)}.")
 
 
+def reject_trainable_vision_tower(env, *, use_peft: bool, freeze_vision_tower: bool) -> None:
+    """A full fine-tune that trains the vision tower under data parallelism: a rank whose step holds no image never
+    runs the tower, and its gradient reduces cannot pair with the ranks that do, so the step hangs. An adapter run
+    trains only what its ``lora_target_modules`` reach, and the shape validated here keeps those off the tower."""
+    if env.observes_images and not use_peft and not freeze_vision_tower:
+        raise ValueError(
+            f"{type(env).__name__} observes images and the run trains the vision tower: a rank whose step holds no "
+            "image would skip it and hang the gradient reduce. Set freeze_vision_tower: true, or train adapters."
+        )
+
+
 def reject_straddling_train_groups(
     per_device_train_batch_size: int, steps_per_generation: int, num_generations: int
 ) -> None:

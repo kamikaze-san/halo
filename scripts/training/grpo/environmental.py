@@ -113,6 +113,7 @@ from halo.runtime.collectives import barrier, combine_across_ranks
 from halo.runtime.consensus import rank0_verdict
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.grpo.environmental.environmental_rules import (
+    reject_trainable_vision_tower,
     reject_unsupported_image_environment,
     reject_unsupported_score_centering,
     reject_unvalidated_composite_served_modes,
@@ -449,6 +450,9 @@ def main():
     if observes_images:
         reject_image_environment_checkpoint(checkpoint_config, vlm_checkpoint, model_config.model_name_or_path)
         reject_unsupported_image_environment(probe_env, async_config, parallelism_config)
+        reject_trainable_vision_tower(
+            probe_env, use_peft=model_config.use_peft, freeze_vision_tower=args.freeze_vision_tower
+        )
     reject_unsyncable_config(
         checkpoint_config,
         async_config.rollout_backend,
