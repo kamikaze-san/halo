@@ -87,6 +87,9 @@ _EXPECTED = {
     },
     "EmbeddingScriptArguments": {},
     "EnvironmentalGRPOScriptArguments": {
+        "freeze_vision_tower": "False",
+        "max_pixels": "None",
+        "min_pixels": "None",
         "answer_field": "'answer'",
         "context_fields": "None",
         "max_prompt_length": "None",

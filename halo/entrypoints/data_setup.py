@@ -201,6 +201,12 @@ def resolve_vlm_run(
     return is_vlm
 
 
+def resolve_environment_vlm_run(observes_images: bool) -> bool:
+    """Whether an environmental run takes the VLM path: the environment's screenshots decide it, since the run has no
+    image dataset column to read. :func:`reject_image_environment_checkpoint` has refused a text checkpoint by then."""
+    return observes_images
+
+
 def reject_image_environment_checkpoint(checkpoint_config, vlm_checkpoint: bool, model_name_or_path: str) -> None:
     """An environment that observes images needs a checkpoint with a vision path its family trains image rows on."""
     if not vlm_checkpoint:

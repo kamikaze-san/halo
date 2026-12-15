@@ -23,7 +23,7 @@ _TRAINING_DIR = REPO_ROOT / "scripts" / "training"
 
 # The run verdict's seam, and the preference scripts' form of it, which also reads the checkpoint config they refuse
 # a prefix LM on.
-_VLM_RUN_SEAMS = {"resolve_vlm_run", "resolve_preference_vlm_run"}
+_VLM_RUN_SEAMS = {"resolve_vlm_run", "resolve_preference_vlm_run", "resolve_environment_vlm_run"}
 
 _DISPATCHING_SCRIPTS = [
     "sft.py",
