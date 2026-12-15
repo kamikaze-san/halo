@@ -488,7 +488,9 @@ def main():
     )
     reject_unfit_on_policy_reference(model_config, grpo_config, parallelism_config)
     if is_vlm:
-        policy = load_policy_model(context, grpo_config, model_config, args, vlm_run=is_vlm, attn_default=requested_attn)
+        policy = load_policy_model(
+            context, grpo_config, model_config, args, vlm_run=is_vlm, attn_default=requested_attn
+        )
         model, tokenizer, processing_class = policy.model, policy.tokenizer, policy.processing_class
     else:
         model, tokenizer = load_model_and_tokenizer(
