@@ -277,7 +277,9 @@ def test_the_search_table_names_every_environment_that_registers_web_search():
     registering = set()
     for env_type, kwargs in _ENV_KWARGS.items():
         env = build_environment(env_type, {**kwargs, **_SEARCH_ENV_KWARGS.get(env_type, {})})
-        if "web_search" in env.registry.names():
+        # An environment with no tools (screen_step answers in one turn) has no registry at all.
+        registry = getattr(env, "registry", None)
+        if registry is not None and "web_search" in registry.names():
             registering.add(env_type)
     assert registering == set(_SEARCH_ENV_KWARGS)
 
