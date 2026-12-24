@@ -4,6 +4,7 @@ Message round trip, and the two plain-text readers (the rollout metrics' transcr
 
 import io
 
+import numpy as np
 import pytest
 from PIL import Image
 
@@ -46,6 +47,55 @@ def test_images_come_back_in_part_order():
     content = [image_part(_jpeg(10, 5)), {"type": "text", "text": "then"}, image_part(_jpeg(20, 5))]
 
     assert [image.size for image in message_images(content)] == [(10, 5), (20, 5)]
+
+
+def test_a_transparent_png_is_pasted_on_white_as_the_engines_loader_does():
+    """vLLM pastes transparency on white; ``convert("RGB")`` keeps the colour stored under the alpha. Values measured
+    from vLLM's ImageMediaIO on the same file (0.34.0): opaque red stays, a half-transparent blue pixel becomes
+    (127, 127, 255), a fully transparent one white."""
+    rgba = np.zeros((4, 8, 4), np.uint8)
+    rgba[:, :4] = (255, 0, 0, 255)
+    rgba[:, 4:] = (0, 0, 255, 0)
+    rgba[0, 4] = (0, 0, 255, 128)
+    buffer = io.BytesIO()
+    Image.fromarray(rgba, "RGBA").save(buffer, "PNG")
+
+    [image] = message_images([image_part(buffer.getvalue(), "image/png")])
+
+    pixels = np.array(image)
+    assert image.mode == "RGB"
+    assert pixels[0, 3].tolist() == [255, 0, 0]
+    assert pixels[0, 4].tolist() == [127, 127, 255]
+    assert pixels[1, 5].tolist() == [255, 255, 255]
+
+
+def test_a_palette_png_with_a_transparent_colour_is_pasted_on_white_too():
+    palette = Image.new("P", (2, 1))
+    palette.putpalette([255, 0, 0, 0, 0, 255])
+    palette.putpixel((1, 0), 1)
+    buffer = io.BytesIO()
+    palette.save(buffer, "PNG", transparency=1)
+
+    [image] = message_images([image_part(buffer.getvalue(), "image/png")])
+
+    assert np.array(image)[0].tolist() == [[255, 0, 0], [255, 255, 255]]
+
+
+def test_a_jpeg_with_an_orientation_tag_is_turned_upright_as_the_engines_loader_does():
+    """Orientation 6 stores the picture a quarter turn off: an 8 x 4 file displays as 4 x 8, as vLLM loads it."""
+    stored = Image.new("RGB", (8, 4))
+    stored.paste((255, 0, 0), (0, 0, 4, 4))
+    stored.paste((0, 255, 0), (4, 0, 8, 4))
+    tags = Image.Exif()
+    tags[0x0112] = 6
+    buffer = io.BytesIO()
+    stored.save(buffer, "JPEG", exif=tags.tobytes(), quality=100)
+
+    [image] = message_images([image_part(buffer.getvalue())])
+
+    assert image.size == (4, 8)
+    top, bottom = np.array(image)[1, 2], np.array(image)[6, 2]
+    assert top[0] > 200 > top[1] and bottom[1] > 200 > bottom[0], "the red half must lead after the turn"
 
 
 def test_an_image_url_that_is_not_a_data_uri_is_refused_because_the_trainer_fetches_nothing():

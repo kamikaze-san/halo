@@ -1,12 +1,13 @@
 """An episode's conversation: messages, the trajectory holding them, step results, and the engine's view."""
 
 import base64
+import contextlib
 import io
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from halo.environments.episodes.candidate_logprobs import CandidateLogprobs
 from halo.environments.episodes.episode_keys import EPISODE_INVALID_KEY
@@ -59,9 +60,27 @@ def message_text(content: Any) -> str:
     )
 
 
+_WHITE = (255, 255, 255)
+
+
+def _as_the_engine_loads(image: Image.Image) -> Image.Image:
+    """``image`` as vLLM's image loader hands it to the model: turned by its EXIF orientation, then, where it carries
+    transparency, pasted on white (a plain ``convert("RGB")`` would keep the colour stored under the alpha, often
+    black). The trainer's pixels must be the engine's, or the same ids score against another picture."""
+    with contextlib.suppress(Exception):  # metadata that does not parse holds no orientation to turn by
+        image = ImageOps.exif_transpose(image)
+    if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        flat = Image.new("RGB", rgba.size, _WHITE)
+        flat.paste(rgba, mask=rgba.getchannel("A"))
+        return flat
+    return image.convert("RGB")
+
+
 def message_images(content: Any) -> list[Image.Image]:
-    """The images a content-part list carries, decoded from their data URIs in order; none for a string. A part that is
-    not a base64 data URI raises: the trainer cannot rebuild pixels from a URL it does not fetch."""
+    """The images a content-part list carries, decoded from their data URIs in order and as the engine loads them
+    (:func:`_as_the_engine_loads`); none for a string. A part that is not a base64 data URI raises: the trainer cannot
+    rebuild pixels from a URL it does not fetch."""
     if not isinstance(content, list):
         return []
     images = []
@@ -71,7 +90,7 @@ def message_images(content: Any) -> list[Image.Image]:
         url = (part.get("image_url") or {}).get("url", "")
         if not url.startswith(_DATA_URI_PREFIX) or ";base64," not in url:
             raise ValueError(f"an image part must be a base64 data URI (data:image/...;base64,...), got {url[:40]!r}")
-        images.append(Image.open(io.BytesIO(base64.b64decode(url.split(";base64,", 1)[1]))).convert("RGB"))
+        images.append(_as_the_engine_loads(Image.open(io.BytesIO(base64.b64decode(url.split(";base64,", 1)[1])))))
     return images
 
 
