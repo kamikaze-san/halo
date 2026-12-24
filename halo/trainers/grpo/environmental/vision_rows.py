@@ -1,26 +1,31 @@
 """Pixels beside an image environment's training rows. Each turn's screenshots go through the checkpoint's image
 processor and ride with the engine's own prompt ids, which already hold the expanded image tokens. A batch carries them
-in TRL's layout: ``num_images`` per row, the pixel tensors concatenated in row order, ``mm_token_type_ids`` over the
-joined ids."""
+in TRL's layout (``num_images`` per row, pixel tensors concatenated in row order, ``mm_token_type_ids`` over the ids)
+for two processor layouts: Gemma 4's (``pixel_values`` per image, ``image_position_ids``) and Qwen's (``pixel_values``
+per patch, a patch grid ``image_grid_thw`` per image)."""
 
 from collections.abc import Sequence
-from itertools import accumulate
 from typing import Any, NamedTuple
 
 import torch
 from PIL import Image
+from trl.trainer.utils import split_pixel_values_by_grid
 
 from halo.environments.episodes.messages import Message, message_images
 
 _IMAGE_COUNTS_KEY = "num_soft_tokens_per_image"
-_PIXEL_KEYS = ("pixel_values", "image_position_ids")
+_POSITIONS_KEY = "image_position_ids"
+_GRID_KEY = "image_grid_thw"
+_LAYOUT_KEYS = (_POSITIONS_KEY, _GRID_KEY)
 
 
 class RowImages(NamedTuple):
-    """One training row's screenshots as the model takes them."""
+    """One training row's screenshots as the model takes them: ``layout`` is the per-image tensor beside the pixels,
+    named by ``layout_key`` (one row per image either way)."""
 
-    pixel_values: torch.Tensor  # [images, patches, dim]
-    image_position_ids: torch.Tensor  # [images, patches, 2]
+    pixel_values: torch.Tensor  # [images, patches, dim] under image_position_ids, [total patches, dim] under the grid
+    layout: torch.Tensor  # image_position_ids [images, patches, 2], or image_grid_thw [images, 3]
+    layout_key: str
 
 
 def view_images(messages: Sequence[Message]) -> list[Image.Image]:
@@ -29,7 +34,7 @@ def view_images(messages: Sequence[Message]) -> list[Image.Image]:
 
 
 class ImageRowEncoder:
-    """Refuses at construction a processor whose output it cannot lay out (Gemma 4's layout is the one carried)."""
+    """Refuses at construction a processor whose output it cannot lay out (Gemma 4's and Qwen's layouts are carried)."""
 
     def __init__(self, processor):
         image_processor = getattr(processor, "image_processor", None)
@@ -41,21 +46,33 @@ class ImageRowEncoder:
             )
         self._image_processor = image_processor
         self.image_token_id = int(image_token_id)
-        missing = {*_PIXEL_KEYS, _IMAGE_COUNTS_KEY} - set(self._process([Image.new("RGB", (64, 64))]))
-        if missing:
+        probe = self._process([Image.new("RGB", (64, 64))])
+        if _POSITIONS_KEY in probe and _IMAGE_COUNTS_KEY in probe:
+            self.layout_key = _POSITIONS_KEY
+        elif _GRID_KEY in probe and getattr(image_processor, "merge_size", None):
+            self.layout_key = _GRID_KEY
+            self._merge_area = int(image_processor.merge_size) ** 2
+        else:
             raise ValueError(
-                f"image environments train on processors that return {sorted((*_PIXEL_KEYS, _IMAGE_COUNTS_KEY))} "
-                f"(Gemma 4); {type(image_processor).__name__} returns no {sorted(missing)}"
+                f"image environments train on processors that return pixel_values with either {_POSITIONS_KEY} and "
+                f"{_IMAGE_COUNTS_KEY} (Gemma 4) or {_GRID_KEY} and a merge_size (Qwen); {type(image_processor).__name__} "
+                f"returns {sorted(probe)}"
             )
 
     def _process(self, images: list[Image.Image]):
         return self._image_processor(images=images, return_tensors="pt")
 
+    def _image_tokens(self, encoded) -> int:
+        """The placeholders the engine's template puts in for these images."""
+        if self.layout_key == _POSITIONS_KEY:
+            return int(encoded[_IMAGE_COUNTS_KEY].sum())
+        return int(encoded[_GRID_KEY].prod(-1).sum()) // self._merge_area
+
     def encode(self, images: list[Image.Image], prompt_ids: Sequence[int]) -> RowImages | None:
         """``None`` for a text-only request. Raises ``ValueError`` where the engine's prompt holds another number of
         image tokens than the processor expands these images to: the pixels would score against the wrong tokens."""
         encoded = self._process(images) if images else None
-        expected = 0 if encoded is None else int(encoded[_IMAGE_COUNTS_KEY].sum())
+        expected = 0 if encoded is None else self._image_tokens(encoded)
         found = sum(token == self.image_token_id for token in prompt_ids)
         if found != expected:
             raise ValueError(
@@ -65,7 +82,7 @@ class ImageRowEncoder:
             )
         if encoded is None:
             return None
-        return RowImages(encoded["pixel_values"], encoded["image_position_ids"])
+        return RowImages(encoded["pixel_values"], encoded[self.layout_key], self.layout_key)
 
 
 def stack_image_rows(rows: Sequence[RowImages | None], input_ids: torch.Tensor, image_token_id: int) -> dict[str, Any]:
@@ -75,24 +92,26 @@ def stack_image_rows(rows: Sequence[RowImages | None], input_ids: torch.Tensor, 
         return {}
     return {
         "pixel_values": torch.cat([row.pixel_values for row in held]).to(input_ids.device),
-        "image_position_ids": torch.cat([row.image_position_ids for row in held]).to(input_ids.device),
-        "num_images": [0 if row is None else len(row.pixel_values) for row in rows],
+        held[0].layout_key: torch.cat([row.layout for row in held]).to(input_ids.device),
+        "num_images": [0 if row is None else len(row.layout) for row in rows],
         "mm_token_type_ids": (input_ids == image_token_id).long(),
     }
 
 
 def select_image_rows(vision: dict[str, Any], rows: Sequence[int]) -> dict[str, Any]:
-    """``vision`` for ``rows``, in that order. Without pixel tensors where none of them holds an image: the Gemma 4
-    forward cannot reshape an empty one."""
+    """``vision`` for ``rows``, in that order. Without pixel tensors where none of them holds an image: the model's
+    forward cannot reshape an empty one. The per-row cut is TRL's own (``split_pixel_values_by_grid``), which knows
+    each layout's row bounds: patches per image under the grid, images otherwise."""
     if not vision:
         return {}
     selected: dict[str, Any] = {"mm_token_type_ids": vision["mm_token_type_ids"][list(rows)]}
     counts = [int(vision["num_images"][row]) for row in rows]
     if not sum(counts):
         return selected
-    bounds = [0, *accumulate(int(count) for count in vision["num_images"])]
-    for key in _PIXEL_KEYS:
-        selected[key] = torch.cat([vision[key][bounds[row] : bounds[row + 1]] for row in rows])
+    layout_key = next(key for key in _LAYOUT_KEYS if key in vision)
+    per_row = split_pixel_values_by_grid({key: vision[key] for key in ("pixel_values", layout_key, "num_images")})
+    for key in ("pixel_values", layout_key):
+        selected[key] = torch.cat([per_row[key][row] for row in rows])
     selected["num_images"] = counts
     return selected
 

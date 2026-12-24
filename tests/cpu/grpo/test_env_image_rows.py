@@ -10,6 +10,7 @@ import json
 import types
 from collections import defaultdict
 
+import numpy as np
 import pytest
 import torch
 from PIL import Image
@@ -32,7 +33,14 @@ from halo.trainers.grpo.environmental.trainer import DistributedAsyncEnvironment
 from halo.trainers.grpo.environmental.trajectory_tokenize import TurnRow
 from halo.trainers.grpo.environmental.vision_rows import ImageRowEncoder, select_image_rows, stack_image_rows
 from tests.common.models import GEMMA4_26B_A4B
-from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.common.offline_grpo_vlm import VLM_PROCESSOR
+from tests.common.tiny_models import (
+    TINY_MOE_VLM_FAMILIES,
+    TINY_QWEN3_5_COMPOSITE_FAMILY,
+    TINY_QWEN3_VL_FAMILY,
+    tiny_family_model,
+)
+from tests.common.tiny_processors import tiny_processor
 from tests.common.tokenizers import load_cached_processor
 from tests.common.world_metrics import attach_world_metrics
 
@@ -113,10 +121,60 @@ def _direct_logps(model, processor, row: TurnRow) -> torch.Tensor:
     inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "use_cache": False}
     if row.images is not None:
         inputs["pixel_values"] = row.images.pixel_values
-        inputs["image_position_ids"] = row.images.image_position_ids
+        inputs[row.images.layout_key] = row.images.layout
         inputs["mm_token_type_ids"] = (ids == processor.image_token_id).long()
     logits = model(**inputs).logits[0, len(row.prompt_ids) - 1 : -1]
     return logits.float().log_softmax(-1).gather(1, row.completion_ids[:, None]).squeeze(1)
+
+
+def _assert_rows_score_like_plain_forwards(trainer, model, processor, rows, num_images) -> None:
+    """The rows stacked, shuffled and split as a run does, then scored: each equals a plain forward of that row alone,
+    and the pixels reach the scores."""
+    step = trainer._stack_rows(rows, torch.device("cpu"))
+    assert step.vision["num_images"] == num_images
+    with torch.no_grad():
+        expected = [_direct_logps(model, processor, row) for row in rows]
+        order = torch.tensor([2, 0, 3, 1])
+        scored = trainer._scored_rows(
+            model,
+            step.prompt_completion_ids[order],
+            step.attention_mask[order],
+            step.logits_to_keep,
+            order,
+            vision=step.vision,
+        )
+        for row, want in enumerate(expected):
+            torch.testing.assert_close(scored[row, : len(want)], want, atol=1e-4, rtol=1e-4)
+
+        # TRL's buffer refill, then each micro-batch scored the way its loss forward calls the scorer.
+        batch = {
+            "ids": step.prompt_completion_ids,
+            "mask": step.attention_mask,
+            "row": torch.arange(len(rows)),
+            **step.vision,
+        }
+        torch.manual_seed(3)
+        shuffled = shuffle_sequence_dict(split_pixel_values_by_grid(batch))
+        for micro in map(unsplit, split_tensor_dict(shuffled, 2)):
+            logps, _, _ = trainer._get_per_token_logps_and_entropies(
+                model,
+                micro["ids"],
+                micro["mask"],
+                step.logits_to_keep,
+                compute_entropy=False,
+                **{key: micro[key] for key in step.vision},
+            )
+            for position, row in enumerate(micro["row"].tolist()):
+                torch.testing.assert_close(logps[position, : len(expected[row])], expected[row], atol=1e-4, rtol=1e-4)
+
+        first_image = num_images.index(next(count for count in num_images if count))
+        blank = {**step.vision, "pixel_values": torch.zeros_like(step.vision["pixel_values"])}
+        unseen = trainer._scored_rows(
+            model, step.prompt_completion_ids, step.attention_mask, step.logits_to_keep, None, vision=blank
+        )
+    assert not torch.allclose(unseen[first_image, : len(expected[first_image])], expected[first_image]), (
+        "the screenshot must reach the scores"
+    )
 
 
 def test_screenshot_rows_score_on_gemma4_like_a_plain_forward_after_trls_shuffle_and_split(processor):
@@ -136,41 +194,59 @@ def test_screenshot_rows_score_on_gemma4_like_a_plain_forward_after_trls_shuffle
 
     step = trainer._stack_rows(rows, torch.device("cpu"))
     assert step.vision["num_images"] == [1, 1, 0, 1]
-    with torch.no_grad():
-        expected = [_direct_logps(model, processor, row) for row in rows]
-        order = torch.tensor([2, 0, 3, 1])
-        scored = trainer._scored_rows(
-            model,
-            step.prompt_completion_ids[order],
-            step.attention_mask[order],
-            step.logits_to_keep,
-            order,
-            vision=step.vision,
-        )
-        for row, want in enumerate(expected):
-            torch.testing.assert_close(scored[row, : len(want)], want, atol=1e-4, rtol=1e-4)
+    _assert_rows_score_like_plain_forwards(trainer, model, processor, rows, [1, 1, 0, 1])
 
-        # TRL's buffer refill, then each micro-batch scored the way its loss forward calls the scorer.
-        batch = {"ids": step.prompt_completion_ids, "mask": step.attention_mask, "row": torch.arange(4), **step.vision}
-        torch.manual_seed(3)
-        shuffled = shuffle_sequence_dict(split_pixel_values_by_grid(batch))
-        for micro in map(unsplit, split_tensor_dict(shuffled, 2)):
-            logps, _, _ = trainer._get_per_token_logps_and_entropies(
-                model,
-                micro["ids"],
-                micro["mask"],
-                step.logits_to_keep,
-                compute_entropy=False,
-                **{key: micro[key] for key in step.vision},
-            )
-            for position, row in enumerate(micro["row"].tolist()):
-                torch.testing.assert_close(logps[position, : len(expected[row])], expected[row], atol=1e-4, rtol=1e-4)
 
-        blank = {**step.vision, "pixel_values": torch.zeros_like(step.vision["pixel_values"])}
-        unseen = trainer._scored_rows(
-            model, step.prompt_completion_ids, step.attention_mask, step.logits_to_keep, None, vision=blank
-        )
-    assert not torch.allclose(unseen[0, : len(expected[0])], expected[0]), "the screenshot must reach the scores"
+QWEN_FAMILIES = {"qwen3_vl": TINY_QWEN3_VL_FAMILY, "qwen3_5": TINY_QWEN3_5_COMPOSITE_FAMILY}
+
+
+def _qwen_row(processor, encoder, sizes, reply) -> TurnRow:
+    """One turn over ``sizes`` images, its prompt ids what the engine returns: the template's text with every image
+    expanded to the grid's placeholders."""
+    images = [
+        Image.fromarray(np.random.RandomState(index).randint(0, 255, (h, w, 3), dtype="uint8"))
+        for index, (w, h) in enumerate(sizes)
+    ]
+    parts = [{"type": "image"} for _ in images] + [{"type": "text", "text": "Describe the image ."}]
+    text = processor.apply_chat_template(
+        [{"role": "user", "content": parts}], tokenize=False, add_generation_prompt=True
+    )
+    prompt = processor(text=text, images=images or None, add_special_tokens=False)["input_ids"][0]
+    completion = processor.tokenizer(reply, add_special_tokens=False)["input_ids"]
+    held = encoder.encode(images, prompt)
+    return TurnRow(
+        torch.tensor(prompt),
+        torch.tensor(completion),
+        torch.ones(len(completion), dtype=torch.bool),
+        None,
+        None,
+        images=held,
+    )
+
+
+@pytest.mark.parametrize("family", QWEN_FAMILIES)
+def test_qwen_rows_with_zero_one_and_two_images_score_like_a_plain_forward_after_trls_shuffle_and_split(family):
+    """Qwen's layout: ``pixel_values`` one row per patch and an ``image_grid_thw`` row per image, so a round of rows
+    holding none, one and two images of different sizes is cut by patches, not by images."""
+    processor = tiny_processor(VLM_PROCESSOR)
+    torch.manual_seed(0)
+    model = tiny_family_model(QWEN_FAMILIES[family], processor.tokenizer)
+    model.config.image_token_id = processor.image_token_id
+    model = model.eval()
+    trainer = _trainer(processor)
+    trainer.model_kwarg_keys = set(inspect.signature(model.forward).parameters)
+    encoder = trainer._image_rows
+    assert encoder.layout_key == "image_grid_thw"
+    rows = [
+        _qwen_row(processor, encoder, [(56, 56)], "click"),
+        _qwen_row(processor, encoder, [], "a plain text row"),
+        _qwen_row(processor, encoder, [(56, 56), (120, 70)], "scroll down"),
+        _qwen_row(processor, encoder, [(100, 40)], "click"),
+    ]
+    grids = [row.images.layout.tolist() for row in rows if row.images is not None]
+    assert len({tuple(map(tuple, grid)) for grid in grids}) == 3, "the images must differ in size"
+
+    _assert_rows_score_like_plain_forwards(trainer, model, processor, rows, [1, 0, 2, 1])
 
 
 @pytest.mark.parametrize("fault", ["no prompt ids", "other image budget", "no sampled ids"])
@@ -197,7 +273,8 @@ def test_the_encoder_counts_the_engines_image_tokens_against_its_own(processor):
 
     held = encoder.encode([image], [encoder.image_token_id] * count)
 
-    assert len(held.pixel_values) == len(held.image_position_ids) == 1
+    assert len(held.pixel_values) == len(held.layout) == 1
+    assert held.layout_key == "image_position_ids"
     assert encoder.encode([], [1, 2, 3]) is None
     with pytest.raises(ValueError, match="image tokens"):
         encoder.encode([image], [encoder.image_token_id] * (count - 1))
