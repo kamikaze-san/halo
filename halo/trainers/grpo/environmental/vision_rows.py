@@ -68,9 +68,18 @@ class ImageRowEncoder:
             return int(encoded[_IMAGE_COUNTS_KEY].sum())
         return int(encoded[_GRID_KEY].prod(-1).sum()) // self._merge_area
 
-    def encode(self, images: list[Image.Image], prompt_ids: Sequence[int]) -> RowImages | None:
+    def encode(
+        self, images: list[Image.Image], prompt_ids: Sequence[int], sampled_ids: Sequence[int] = ()
+    ) -> RowImages | None:
         """``None`` for a text-only request. Raises ``ValueError`` where the engine's prompt holds another number of
-        image tokens than the processor expands these images to: the pixels would score against the wrong tokens."""
+        image tokens than the processor expands these images to (the pixels would score against the wrong tokens), or
+        where the policy sampled the image token itself (the forward counts it among the row's image tokens and raises
+        on one rank while the others wait in the next collective)."""
+        if self.image_token_id in sampled_ids:
+            raise ValueError(
+                "the policy sampled the image token, which the model's forward would count among the row's image "
+                "tokens and fail on: the turn leaves the batch"
+            )
         encoded = self._process(images) if images else None
         expected = 0 if encoded is None else self._image_tokens(encoded)
         found = sum(token == self.image_token_id for token in prompt_ids)

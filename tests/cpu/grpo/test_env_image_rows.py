@@ -249,7 +249,7 @@ def test_qwen_rows_with_zero_one_and_two_images_score_like_a_plain_forward_after
     _assert_rows_score_like_plain_forwards(trainer, model, processor, rows, [1, 0, 2, 1])
 
 
-@pytest.mark.parametrize("fault", ["no prompt ids", "other image budget", "no sampled ids"])
+@pytest.mark.parametrize("fault", ["no prompt ids", "other image budget", "no sampled ids", "sampled image token"])
 def test_an_episode_whose_pixels_cannot_be_lined_up_leaves_the_batch(processor, fault):
     result = _episode(processor, (10, 10, 10), "Open the menu", "click")
     turn = result.trajectory.messages[-1]
@@ -257,6 +257,8 @@ def test_an_episode_whose_pixels_cannot_be_lined_up_leaves_the_batch(processor, 
         turn.prompt_token_ids = None
     elif fault == "other image budget":
         turn.prompt_token_ids.remove(processor.image_token_id)
+    elif fault == "sampled image token":
+        turn.token_ids = [*turn.token_ids, processor.image_token_id]
     else:
         turn.token_ids = None
 
@@ -353,3 +355,20 @@ def test_an_image_environment_needs_per_turn_rows():
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_the_encoder_refuses_a_turn_that_sampled_the_image_token_on_either_layout(processor):
+    """The forward counts the sampled id among the row's image tokens and raises on one rank: refused before it."""
+    image = Image.new("RGB", (160, 100))
+    for encoder_processor in (processor, tiny_processor(VLM_PROCESSOR)):
+        encoder = ImageRowEncoder(encoder_processor)
+        prompt = [encoder.image_token_id] * len(
+            [
+                t
+                for t in encoder_processor(text="x " + encoder_processor.image_token, images=[image])["input_ids"][0]
+                if t == encoder.image_token_id
+            ]
+        )
+        assert encoder.encode([image], prompt) is not None
+        with pytest.raises(ValueError, match="sampled the image token"):
+            encoder.encode([image], prompt, [5, encoder.image_token_id])

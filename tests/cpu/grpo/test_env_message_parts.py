@@ -81,6 +81,18 @@ def test_a_palette_png_with_a_transparent_colour_is_pasted_on_white_too():
     assert np.array(image)[0].tolist() == [[255, 0, 0], [255, 255, 255]]
 
 
+def test_an_rgb_png_with_a_transparent_colour_is_left_as_it_is_as_vllm_0_32_0_does():
+    """vLLM 0.32.0 returns an image already in RGB untouched, a ``tRNS`` colour included (0.34.0 pastes it on white;
+    Halo's image is 0.32.0). Checked against that release's own functions on this file."""
+    pixels = np.array([[[10, 20, 30], [200, 100, 50]]], np.uint8)
+    buffer = io.BytesIO()
+    Image.fromarray(pixels, "RGB").save(buffer, "PNG", transparency=(10, 20, 30))
+
+    [image] = message_images([image_part(buffer.getvalue(), "image/png")])
+
+    assert np.array_equal(np.array(image), pixels)
+
+
 def test_a_jpeg_with_an_orientation_tag_is_turned_upright_as_the_engines_loader_does():
     """Orientation 6 stores the picture a quarter turn off: an 8 x 4 file displays as 4 x 8, as vLLM loads it."""
     stored = Image.new("RGB", (8, 4))

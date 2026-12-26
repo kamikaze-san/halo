@@ -64,11 +64,14 @@ _WHITE = (255, 255, 255)
 
 
 def _as_the_engine_loads(image: Image.Image) -> Image.Image:
-    """``image`` as vLLM's image loader hands it to the model: turned by its EXIF orientation, then, where it carries
-    transparency, pasted on white (a plain ``convert("RGB")`` would keep the colour stored under the alpha, often
-    black). The trainer's pixels must be the engine's, or the same ids score against another picture."""
+    """``image`` as vLLM 0.32.0's image loader hands it to the model: turned by its EXIF orientation; an image already
+    in RGB left as it is (a ``tRNS`` colour on an RGB PNG included); otherwise, where it carries transparency, pasted on
+    white (a plain ``convert("RGB")`` would keep the colour stored under the alpha, often black). The trainer's pixels
+    must be the engine's, or the same ids score against another picture."""
     with contextlib.suppress(Exception):  # metadata that does not parse holds no orientation to turn by
         image = ImageOps.exif_transpose(image)
+    if image.mode == "RGB":
+        return image
     if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
         rgba = image.convert("RGBA")
         flat = Image.new("RGB", rgba.size, _WHITE)

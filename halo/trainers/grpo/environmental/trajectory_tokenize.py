@@ -230,7 +230,7 @@ class TrajectoryTokenizeMixin:
                 if self._image_rows is not None:
                     request = self._rollout_env.observation_view(messages[:idx])
                     try:
-                        images = self._image_rows.encode(view_images(request), prompt_ids)
+                        images = self._image_rows.encode(view_images(request), prompt_ids, m.token_ids)
                     except ValueError as e:  # never raised on one rank: the episode leaves the batch
                         self._invalidate_unrenderable_episode(result, str(e))
                         return single_trajectory_row(self._masked_trajectory_tensors())
