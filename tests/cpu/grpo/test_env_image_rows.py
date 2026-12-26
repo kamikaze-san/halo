@@ -353,10 +353,6 @@ def test_an_image_environment_needs_per_turn_rows():
     reject_whole_trajectory_render_of_rewritten_view(ScreenStepEnvironment(), True)
 
 
-if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-v"]))
-
-
 def test_the_encoder_refuses_a_turn_that_sampled_the_image_token_on_either_layout(processor):
     """The forward counts the sampled id among the row's image tokens and raises on one rank: refused before it."""
     image = Image.new("RGB", (160, 100))
@@ -372,3 +368,7 @@ def test_the_encoder_refuses_a_turn_that_sampled_the_image_token_on_either_layou
         assert encoder.encode([image], prompt) is not None
         with pytest.raises(ValueError, match="sampled the image token"):
             encoder.encode([image], prompt, [5, encoder.image_token_id])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
