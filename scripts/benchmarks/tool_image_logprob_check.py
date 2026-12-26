@@ -632,8 +632,15 @@ def main():
     model = model.float()  # the same bf16 values, held in fp32: an exact upcast, so this pass is the reference forward
     if DEVICE == "cuda":
         torch.cuda.empty_cache()
+    say("SUMMARY_BF16", json=json.dumps(report))
     say("FP32", seconds=round(time.time() - start))
-    report = compare(cases, engine, processor, model, report=report, precision="fp32")
+    try:
+        report = compare(cases, engine, processor, model, report=report, precision="fp32")
+    except Exception:  # noqa: BLE001 - the bf16 rows are already printed; the fp32 pass gets one more try below
+        traceback.print_exc()
+        say("FP32_RETRY", why="the fp32 forward failed; trying the eager experts path")
+        model.set_experts_implementation("eager")
+        report = compare(cases, engine, processor, model, report=report, precision="fp32")
     missing = verify_complete(report)
     for base, variants in aggregate(report).items():
         for variant, row in variants.items():
